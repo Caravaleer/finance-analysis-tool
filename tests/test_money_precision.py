@@ -97,3 +97,34 @@ def test_validation_rejects_non_positive_or_excess_precision(make_authed_client)
         assert body["error"]["type"] == "invalid_request_error"
         assert body["error"]["code"] == "validation_error"
         assert body["error"]["request_id"].startswith("req_")
+
+
+def test_inr_display_uses_indian_digit_grouping():
+    from api.money import format_inr
+
+    assert format_inr("0") == "₹0.00"
+    assert format_inr("999.5") == "₹999.50"
+    assert format_inr("1000") == "₹1,000.00"
+    assert format_inr("100000") == "₹1,00,000.00"
+    assert format_inr("1234567.89") == "₹12,34,567.89"
+    assert format_inr("9999999999.99") == "₹9,99,99,99,999.99"
+    assert format_inr("-2500") == "-₹2,500.00"
+    assert format_inr("42.10", signed=True) == "+₹42.10"
+    assert to_decimal("₹1,23,456.70") == Decimal("123456.70")
+
+
+def test_analytics_insights_are_in_rupees(make_authed_client):
+    c, _ = make_authed_client("inr_insights_user")
+    c.post(
+        "/api/v1/transactions/batch",
+        json={
+            "transactions": [
+                {"date": "2026-03-01", "category": "Salary", "amount": "125000.00", "type": "income"},
+                {"date": "2026-03-02", "category": "Rent", "amount": "28000.00", "type": "expense"},
+            ]
+        },
+    )
+    texts = " ".join(i["title"] + " " + i["text"] for i in c.get("/api/v1/analytics").json()["insights"])
+    assert "₹28,000.00" in texts
+    assert "₹1,25,000.00" in texts
+    assert "$" not in texts

@@ -404,7 +404,7 @@ export default function LedgerTab({ notify }) {
                   />
                 </div>
                 <div className="field">
-                  <label htmlFor="tx-amount">Amount ($)</label>
+                  <label htmlFor="tx-amount">Amount (₹)</label>
                   <input
                     id="tx-amount"
                     className="input tabular-nums"

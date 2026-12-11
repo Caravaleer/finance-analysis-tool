@@ -20,7 +20,7 @@ from api.money import (
     CENT,
     ZERO,
     decimal_to_cents,
-    format_money,
+    format_inr,
     pct_change,
     pct_of,
     safe_divide,
@@ -410,7 +410,7 @@ def _build_insights(
                 title=f"Top Spend Driver: {highest_spend_category}",
                 text=(
                     f"{highest_spend_category} represents {share}% of expenses "
-                    f"(${format_money(highest_spend_amount)}) in the selected window."
+                    f"({format_inr(highest_spend_amount)}) in the selected window."
                 ),
             )
         )
@@ -433,8 +433,8 @@ def _build_insights(
                 severity=sev,  # type: ignore[arg-type]
                 title=f"Savings Rate: {savings_rate:.1f}% ({label})",
                 text=(
-                    f"Net cashflow is ${format_money(net_savings)} on "
-                    f"${format_money(total_income)} of total income."
+                    f"Net cashflow is {format_inr(net_savings)} on "
+                    f"{format_inr(total_income)} of total income."
                 ),
             )
         )
@@ -447,7 +447,7 @@ def _build_insights(
                 FinancialInsight(
                     severity="positive",
                     title=f"Strongest Cashflow Month: {best.month}",
-                    text=f"Peak net savings of +${format_money(best.net)} achieved in {best.month}.",
+                    text=f"Peak net savings of {format_inr(best.net, signed=True)} achieved in {best.month}.",
                 )
             )
 
@@ -459,8 +459,8 @@ def _build_insights(
                 severity=sev,  # type: ignore[arg-type]
                 title=f"Period Spend Trend: {abs(prev_change_expense_pct):.1f}% {direction}",
                 text=(
-                    f"Spending {direction} from ${format_money(prev_total_expense)} to "
-                    f"${format_money(total_expense)} versus the preceding window."
+                    f"Spending {direction} from {format_inr(prev_total_expense)} to "
+                    f"{format_inr(total_expense)} versus the preceding window."
                 ),
             )
         )
@@ -472,7 +472,7 @@ def _build_insights(
                 severity="neutral",
                 title=f"Peak Spend Day: {peak_dow.day}",
                 text=(
-                    f"{peak_dow.day} accounts for ${format_money(peak_dow.total)} across "
+                    f"{peak_dow.day} accounts for {format_inr(peak_dow.total)} across "
                     f"{peak_dow.count} expense transactions."
                 ),
             )
@@ -483,7 +483,7 @@ def _build_insights(
         insights.append(
             FinancialInsight(
                 severity="neutral",
-                title=f"Largest Single Outflow: ${format_money(largest.amount)}",
+                title=f"Largest Single Outflow: {format_inr(largest.amount)}",
                 text=f"Recorded under {largest.category} on {largest.date}.",
             )
         )

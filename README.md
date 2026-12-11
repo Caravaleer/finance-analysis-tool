@@ -8,13 +8,15 @@ Axiom is a personal finance ledger with cashflow analytics. You record income an
 importing bank statements (CSV/XLS/XLSX), and the dashboard shows monthly cashflow, category breakdowns, a
 running balance, period-over-period changes, and a burn-rate projection for the rest of the month.
 
+All amounts are Indian rupees (₹), shown with Indian digit grouping (₹12,34,567.89).
+
 **Stack:** FastAPI · SQLAlchemy 2 · Pydantic v2 · PostgreSQL (Supabase) · React 18 + Vite + Recharts · Vercel
 
 ## Engineering highlights
 
 | Problem | What Axiom does | Where |
 | --- | --- | --- |
-| Floats can't represent `0.10` exactly | Money is `Decimal` end to end: `NUMERIC(12,2)` in PostgreSQL, integer cents in SQLite, 2-dp strings in JSON. Totals are `SUM()`ed in the database, exactly. | [`api/money.py`](api/money.py), [`api/models.py`](api/models.py) |
+| Floats can't represent `0.10` exactly | Money is `Decimal` end to end: `NUMERIC(12,2)` in PostgreSQL, integer paise in SQLite, 2-dp strings in JSON. Totals are `SUM()`ed in the database, exactly. | [`api/money.py`](api/money.py), [`api/models.py`](api/models.py) |
 | A retried POST creates a duplicate transaction | `Idempotency-Key` header: same key + same body replays the stored response; same key + different body is a `409`. The web client keeps one key per submission and retries transient failures with it. | [`api/idempotency.py`](api/idempotency.py), [`frontend/src/api.js`](frontend/src/api.js) |
 | Overlapping bank statements double-count rows | Each imported row gets a SHA-256 fingerprint that includes its occurrence index, so re-uploads are skipped but two genuine identical purchases on one day are both kept. | [`api/statements.py`](api/statements.py) |
 | A public demo account gets vandalized | Every demo click provisions a private, seeded sandbox user that is deleted after 24 hours, with a cap on live sandboxes. | [`api/auth.py`](api/auth.py) |

@@ -63,9 +63,33 @@ def cents_to_decimal(cents: int) -> Decimal:
     return (Decimal(cents) / HUNDRED).quantize(CENT, rounding=ROUND_HALF_UP)
 
 
+CURRENCY_CODE = "INR"
+CURRENCY_SYMBOL = "\u20b9"  # ₹
+
+
 def format_money(value: MoneyInput) -> str:
     """Return canonical two-decimal string representation, e.g. '1250.50'."""
     return f"{to_decimal(value):.2f}"
+
+
+def format_inr(value: MoneyInput, *, signed: bool = False) -> str:
+    """Format for display with Indian digit grouping, e.g. '₹12,34,567.89'.
+
+    The last three integer digits form one group and every two digits above
+    that form the next (lakh, crore), matching how amounts are written in India.
+    """
+    dec = to_decimal(value)
+    whole, frac = f"{abs(dec):.2f}".split(".")
+    head, tail = whole[:-3], whole[-3:]
+    groups = []
+    while len(head) > 2:
+        groups.insert(0, head[-2:])
+        head = head[:-2]
+    if head:
+        groups.insert(0, head)
+    grouped = ",".join([*groups, tail])
+    sign = "-" if dec < ZERO else ("+" if signed and dec > ZERO else "")
+    return f"{sign}{CURRENCY_SYMBOL}{grouped}.{frac}"
 
 
 def sum_decimals(values: Iterable[MoneyInput]) -> Decimal:

@@ -25,18 +25,18 @@ an amount in a float on the server:
 | --- | --- |
 | Arithmetic (`api/money.py`) | `decimal.Decimal`, quantized to `0.01` with `ROUND_HALF_UP` |
 | PostgreSQL | `NUMERIC(12, 2)` with `CHECK (amount > 0)` |
-| SQLite (dev/test) | `BIGINT` minor units (cents) |
-| JSON | 2-dp string (`"1234.50"`) plus integer `*_cents` |
-| UI | formatted digit-by-digit from the string (`frontend/src/format.js`) |
+| SQLite (dev/test) | `BIGINT` minor units (paise) |
+| JSON | 2-dp string (`"1234.50"`) plus integer `*_cents` (minor units, i.e. paise) |
+| UI | formatted digit-by-digit from the string as ₹ with Indian grouping (`frontend/src/format.js`) |
 
-**Why integer cents on SQLite instead of TEXT.** SQLite has no fixed-point type. `REAL` drifts; `TEXT` sorts
+**Why integer paise on SQLite instead of TEXT.** SQLite has no fixed-point type. `REAL` drifts; `TEXT` sorts
 lexicographically (`"9.00" > "10.00"`) and `SUM()` silently coerces it to float. Integers keep `ORDER BY`,
 comparisons and `SUM()` exact inside the database. The `MoneyNumeric` type decorator hides the difference, and
 because `func.sum(Transaction.amount)` inherits that type, aggregates come back as `Decimal` on both dialects.
 The ledger's global totals are therefore a single `GROUP BY type` query rather than a scan in Python.
 
 **Input validation.** Pydantic rejects booleans, `NaN`/`Infinity`, values `<= 0`, more than 2 decimal places,
-and anything above `9,999,999,999.99` (the `NUMERIC(12,2)` ceiling) with a `422`.
+and anything above `₹9,99,99,99,999.99` (the `NUMERIC(12,2)` ceiling) with a `422`.
 
 ## 3. Idempotent writes
 
@@ -80,7 +80,7 @@ sha256(user_id | YYYY-MM-DD | lower(description) | amount:.2f | type | occurrenc
 ```
 
 `occurrence` is the 1-based index of the row among identical `(date, description, amount, type)` rows **in the
-same file**. Without it, two genuine $4.50 coffees on the same day would collapse into one and the ledger would
+same file**. Without it, two genuine ₹45 coffees on the same day would collapse into one and the ledger would
 silently lose money. With it:
 
 | Upload | Rows | Fingerprints | Result |
@@ -157,7 +157,7 @@ full test suite against the result.
   move to SQL (`date_trunc` + window functions; the migration already ships a `get_user_running_balance` function).
 - **No rate limiting** on login or registration. On Vercel this belongs at the edge (WAF rules) or in a shared
   store like Redis, not in-process.
-- **Single currency, naive dates.** Amounts carry no currency code and dates have no timezone. Multi-currency
+- **Single currency (INR), naive dates.** Every amount is in rupees and carries no currency code; dates have no timezone. Multi-currency
   would need a currency column and per-currency aggregation, never summing across currencies.
 - **Single signing key.** There is no key rotation; rotating `SECRET_KEY` signs everyone out. A `kid` header and
   a key ring would fix this.

@@ -207,14 +207,16 @@ def seed_demo_transactions(db: Session, user_id: int) -> int:
             year -= 1
     months.reverse()
 
+    # (category, min paise, max paise). Amounts are in rupees, sized for a
+    # salaried professional in an Indian metro.
     expense_templates: list[tuple[str, int, int]] = [
-        ("Groceries & Market", 4200, 14800),  # cents: 42.00 - 148.00
-        ("Dining & Coffee", 1450, 8900),  # 14.50 - 89.00
-        ("Cloud & Subscriptions", 1200, 4900),  # 12.00 - 49.00
-        ("Transit & Fuel", 1800, 6800),  # 18.00 - 68.00
-        ("Shopping & Gear", 3500, 24500),  # 35.00 - 245.00
-        ("Health & Fitness", 2800, 14000),  # 28.00 - 140.00
-        ("Entertainment", 1600, 9500),  # 16.00 - 95.00
+        ("Groceries & Market", 60000, 350000),  # ₹600 - ₹3,500
+        ("Dining & Coffee", 25000, 220000),  # ₹250 - ₹2,200
+        ("Cloud & Subscriptions", 19900, 149900),  # ₹199 - ₹1,499
+        ("Transit & Fuel", 15000, 180000),  # ₹150 - ₹1,800
+        ("Shopping & Gear", 80000, 950000),  # ₹800 - ₹9,500
+        ("Health & Fitness", 50000, 400000),  # ₹500 - ₹4,000
+        ("Entertainment", 30000, 250000),  # ₹300 - ₹2,500
     ]
 
     txs: list[Transaction] = []
@@ -222,7 +224,7 @@ def seed_demo_transactions(db: Session, user_id: int) -> int:
         max_day = min(today.day, 28) if (yr == today.year and mo == today.month) else 28
 
         # Primary salary (1st of month)
-        salary_cents = 685000 + (idx * 5000)  # $6,850.00 -> $7,400.00 gradual growth
+        salary_cents = 11000000 + (idx * 100000)  # ₹1,10,000 -> ₹1,21,000 gradual growth
         txs.append(
             Transaction(
                 user_id=user_id,
@@ -235,7 +237,7 @@ def seed_demo_transactions(db: Session, user_id: int) -> int:
 
         # Consulting / Advisory income (most months)
         if idx % 2 == 0 and max_day >= 12:
-            advisory_cents = rng.randint(95000, 185000)
+            advisory_cents = rng.randint(1500000, 3500000)  # ₹15,000 - ₹35,000
             txs.append(
                 Transaction(
                     user_id=user_id,
@@ -253,7 +255,7 @@ def seed_demo_transactions(db: Session, user_id: int) -> int:
                     user_id=user_id,
                     date=datetime(yr, mo, min(18, max_day), 11, 0),
                     category="Dividends & Yield",
-                    amount=to_decimal(Decimal(rng.randint(24000, 42000)) / Decimal(100)),
+                    amount=to_decimal(Decimal(rng.randint(250000, 600000)) / Decimal(100)),  # ₹2,500 - ₹6,000
                     type="income",
                 )
             )
@@ -265,14 +267,14 @@ def seed_demo_transactions(db: Session, user_id: int) -> int:
                     user_id=user_id,
                     date=datetime(yr, mo, 2, 8, 30),
                     category="Rent & Housing",
-                    amount=Decimal("2250.00"),
+                    amount=Decimal("28000.00"),
                     type="expense",
                 )
             )
 
         # Utilities & Fiber
         if max_day >= 5:
-            util_cents = rng.randint(18500, 29500)
+            util_cents = rng.randint(220000, 380000)  # ₹2,200 - ₹3,800
             txs.append(
                 Transaction(
                     user_id=user_id,

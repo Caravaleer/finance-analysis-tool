@@ -632,7 +632,7 @@ export default function AnalyticsTab({ notify }) {
             }}
           >
             <div className="field">
-              <label htmlFor="sim-savings">Target Savings Buffer ($)</label>
+              <label htmlFor="sim-savings">Target Savings Buffer (₹)</label>
               <input
                 id="sim-savings"
                 className="input tabular-nums"
