@@ -1,105 +1,58 @@
+"""Seed a local Axiom account with 12 months of realistic transactions.
+
+Usage:
+    python seed_demo_data.py --username alice --password 'correct-horse-battery'
+
+This creates an ordinary (non-sandbox) account you can sign into from the UI.
+The hosted "Try the demo" button does not need this script: it provisions a
+fresh sandbox per visitor through POST /api/v1/auth/demo.
 """
-Seed script to create realistic sample data for local testing across 12+ months and 8+ categories.
-"""
-import random
-from datetime import datetime, timedelta
-from api.index import app, db, User, Transaction
 
-CATEGORIES_EXPENSE = [
-    'Groceries & Food', 'Rent & Housing', 'Dining Out', 'Utilities & Bills',
-    'Transport & Fuel', 'Shopping & Clothing', 'Entertainment', 'Healthcare'
-]
+from __future__ import annotations
 
-CATEGORIES_INCOME = [
-    'Salary & Bonus', 'Freelance & Consulting', 'Dividends & Investments'
-]
+import argparse
 
-def seed_data(username='analysistest'):
-    with app.app_context():
-        user = User.query.filter_by(username=username).first()
-        if not user:
-            print(f"User {username} not found.")
-            return
+from sqlalchemy import delete, select
 
-        # Clear existing
-        Transaction.query.filter_by(user_id=user.id).delete()
-        db.session.commit()
+from api.auth import DEMO_USERNAME_PREFIX, hash_password, seed_demo_transactions
+from api.models import SessionLocal, Transaction, TransactionFingerprint, User, init_db
 
-        start_date = datetime.now() - timedelta(days=365)
-        txs = []
+DEFAULT_USERNAME = "axiom_local"
+DEFAULT_PASSWORD = "axiom-local-password"
 
-        # Generate ~250 transactions over 12 months
-        for month_offset in range(13):
-            month_date = start_date + timedelta(days=month_offset * 30)
 
-            # Monthly Salary (1st of month)
-            txs.append(Transaction(
-                user_id=user.id,
-                date=month_date.replace(day=1),
-                category='Salary & Bonus',
-                amount=round(random.uniform(45000, 55000), 2),
-                type='income'
-            ))
+def seed_user(username: str, password: str, *, reset: bool = True) -> int:
+    """Create or locate ``username`` and add 12 months of seeded transactions."""
+    if username.lower().startswith(DEMO_USERNAME_PREFIX):
+        raise SystemExit(f"Usernames starting with '{DEMO_USERNAME_PREFIX}' are reserved for sandboxes.")
 
-            # Occasional Freelance
-            if random.random() > 0.4:
-                txs.append(Transaction(
-                    user_id=user.id,
-                    date=month_date.replace(day=min(random.randint(10, 20), 28)),
-                    category='Freelance & Consulting',
-                    amount=round(random.uniform(8000, 20000), 2),
-                    type='income'
-                ))
+    init_db()
+    with SessionLocal() as db:
+        user = db.execute(select(User).where(User.username == username)).scalar_one_or_none()
+        if user is None:
+            user = User(username=username, password=hash_password(password))
+            db.add(user)
+            db.flush()
+            print(f"Created user '{username}' (id={user.id}).")
 
-            # Monthly Rent
-            txs.append(Transaction(
-                user_id=user.id,
-                date=month_date.replace(day=2),
-                category='Rent & Housing',
-                amount=15000.0,
-                type='expense'
-            ))
+        if reset:
+            db.execute(delete(TransactionFingerprint).where(TransactionFingerprint.user_id == user.id))
+            db.execute(delete(Transaction).where(Transaction.user_id == user.id))
 
-            # Utilities
-            txs.append(Transaction(
-                user_id=user.id,
-                date=month_date.replace(day=5),
-                category='Utilities & Bills',
-                amount=round(random.uniform(2200, 4500), 2),
-                type='expense'
-            ))
+        count = seed_demo_transactions(db, user.id)
+        db.commit()
+        print(f"Seeded {count} transactions across 12 months for '{username}'.")
+        return count
 
-            # 15-20 varied transactions in the month
-            for _ in range(random.randint(15, 20)):
-                day_num = random.randint(1, 28)
-                tx_date = month_date.replace(day=day_num, hour=random.randint(9, 21), minute=random.randint(0, 59))
-                cat = random.choice(CATEGORIES_EXPENSE)
-                if cat == 'Groceries & Food':
-                    amt = round(random.uniform(400, 2500), 2)
-                elif cat == 'Dining Out':
-                    amt = round(random.uniform(300, 1800), 2)
-                elif cat == 'Transport & Fuel':
-                    amt = round(random.uniform(150, 1200), 2)
-                elif cat == 'Shopping & Clothing':
-                    amt = round(random.uniform(800, 4500), 2)
-                elif cat == 'Entertainment':
-                    amt = round(random.uniform(250, 1500), 2)
-                elif cat == 'Healthcare':
-                    amt = round(random.uniform(500, 3000), 2)
-                else:
-                    amt = round(random.uniform(200, 1000), 2)
 
-                txs.append(Transaction(
-                    user_id=user.id,
-                    date=tx_date,
-                    category=cat,
-                    amount=amt,
-                    type='expense'
-                ))
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Seed an Axiom account with demo ledger data.")
+    parser.add_argument("--username", default=DEFAULT_USERNAME, help=f"default: {DEFAULT_USERNAME}")
+    parser.add_argument("--password", default=DEFAULT_PASSWORD, help="used only when creating the user")
+    parser.add_argument("--no-reset", action="store_true", help="append instead of replacing existing rows")
+    args = parser.parse_args()
+    seed_user(args.username, args.password, reset=not args.no_reset)
 
-        db.session.add_all(txs)
-        db.session.commit()
-        print(f"Successfully seeded {len(txs)} transactions across 12+ months for {username}!")
 
-if __name__ == '__main__':
-    seed_data()
+if __name__ == "__main__":
+    main()

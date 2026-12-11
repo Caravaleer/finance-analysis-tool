@@ -1,11 +1,11 @@
-Flask
-Flask-SQLAlchemy
-psycopg2-binary
-psycopg[binary]
-Flask-Migrate
-flask-bcrypt
-flask-login
-pandas
+# Runtime dependencies (installed by Vercel for the serverless function).
+fastapi>=0.115.0
+sqlalchemy>=2.0.30
+pydantic>=2.8.0
+bcrypt>=4.2.0
+PyJWT>=2.9.0
+python-multipart>=0.0.12
+psycopg[binary]>=3.2.0
+pandas>=2.2.0
+openpyxl>=3.1.5
 xlrd>=2.0.1
-xlsxwriter
-openpyxl

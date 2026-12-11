@@ -1,15 +1,25 @@
 .vercel
 *.log
 *.pyc
-__pycache__
+__pycache__/
+.pytest_cache/
 instance/
 *.db
+*.sqlite
+*.sqlite3
 
-# Environments 
-.env 
-.venv 
-env/ 
-venv/ 
-ENV/ 
-env.bak/ 
-venv.bak/ 
+# Frontend build & dependencies
+node_modules/
+frontend/node_modules/
+frontend/dist/
+
+# Environments
+.env
+.env.*
+!.env.example
+.venv/
+env/
+venv/
+ENV/
+env.bak/
+venv.bak/

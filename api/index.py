@@ -1,705 +1,675 @@
-import os
-import io
-import csv
-import tempfile
-from datetime import datetime
-import pandas as pd
-from werkzeug.utils import secure_filename
-from flask import Flask, render_template, request, redirect, url_for, jsonify, session, flash, Response
-from flask_sqlalchemy import SQLAlchemy
-from sqlalchemy import text
-from sqlalchemy.exc import IntegrityError
-from flask_bcrypt import Bcrypt
-from flask_login import LoginManager, UserMixin, login_user, logout_user, login_required, current_user
+"""Axiom Financial Analytics FastAPI ASGI application entrypoint."""
 
-app = Flask(__name__)
+from __future__ import annotations
 
-# Jinja template helpers
-app.jinja_env.globals['hasattr'] = hasattr
+import logging
+import math
+import uuid
+from datetime import date, datetime
+from pathlib import Path
+from typing import Literal
 
-@app.template_filter('format_date')
-def format_date(value):
-    if not value:
-        return ''
-    if hasattr(value, 'strftime'):
-        return value.strftime('%Y-%m-%d')
-    return str(value)[:10]
+from fastapi import Depends, FastAPI, File, Header, Query, Request, Response, UploadFile, status
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+from sqlalchemy import func, select, text
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
+from sqlalchemy.orm import Session
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
-def get_database_uri():
-    raw_url = os.getenv('DATABASE_URL', '')
-    if not raw_url:
-        return 'sqlite:///finances.db'
+from api.analytics import (
+    calculate_projection,
+    get_analytics_categories,
+    get_analytics_data,
+    serialize_transaction,
+)
+from api.auth import get_current_user
+from api.auth import router as auth_router
+from api.config import get_settings
+from api.errors import AxiomAPIError
+from api.idempotency import (
+    compute_payload_hash,
+    lookup_idempotency_replay,
+    resolve_idempotency_race,
+    store_idempotency_record,
+    validate_idempotency_key,
+)
+from api.models import Transaction, User, get_db, init_db
+from api.money import ZERO, decimal_to_cents, to_decimal
+from api.schemas import (
+    AnalyticsResponse,
+    BatchTransactionCreate,
+    BatchTransactionResponse,
+    DeleteTransactionResponse,
+    HealthResponse,
+    ImportSummaryResponse,
+    PaginatedTransactionsResponse,
+    ProjectionRequest,
+    ProjectionResponse,
+    TransactionCreate,
+    TransactionOut,
+    TransactionUpdate,
+)
+from api.statements import export_transactions_payload, import_statement_bytes
 
-    # Check available drivers
-    try:
-        import psycopg  # noqa: F401
-        has_psycopg3 = True
-    except ImportError:
-        has_psycopg3 = False
+logger = logging.getLogger("axiom.api")
+settings = get_settings()
 
-    try:
-        import psycopg2  # noqa: F401
-        has_psycopg2 = True
-    except ImportError:
-        has_psycopg2 = False
+FRONTEND_DIST = Path(__file__).resolve().parent.parent / "frontend" / "dist"
 
-    # Fix legacy postgres:// dialect prefix
-    if raw_url.startswith('postgres://'):
-        raw_url = raw_url.replace('postgres://', 'postgresql://', 1)
 
-    # Route to the available driver
-    if raw_url.startswith('postgresql+psycopg://') and not has_psycopg3 and has_psycopg2:
-        raw_url = raw_url.replace('postgresql+psycopg://', 'postgresql+psycopg2://', 1)
-    elif raw_url.startswith('postgresql://'):
-        if not has_psycopg3 and has_psycopg2:
-            raw_url = raw_url.replace('postgresql://', 'postgresql+psycopg2://', 1)
-        elif has_psycopg3 and not has_psycopg2:
-            raw_url = raw_url.replace('postgresql://', 'postgresql+psycopg://', 1)
+app = FastAPI(
+    title="Axiom Financial Analytics API",
+    version="2.0.0",
+    docs_url="/api/docs",
+    openapi_url="/api/openapi.json",
+)
 
-    # For remote PostgreSQL (e.g. Supabase), ensure sslmode=require if not already present
-    if 'postgresql' in raw_url and 'sslmode=' not in raw_url:
-        separator = '&' if '?' in raw_url else '?'
-        raw_url = f"{raw_url}{separator}sslmode=require"
+# Create missing tables at import time. Serverless runtimes do not reliably run
+# ASGI lifespan hooks, and create_all is a no-op once the schema exists.
+try:
+    init_db()
+except SQLAlchemyError as exc:  # pragma: no cover - surfaced by /api/healthz instead
+    logger.warning("Schema bootstrap skipped: %s", exc)
 
-    return raw_url
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=settings.cors_origins,
+    allow_credentials=True,
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    allow_headers=["*"],
+    expose_headers=["X-Request-Id", "X-Idempotent-Replayed", "Content-Disposition"],
+)
 
-app.config['SQLALCHEMY_DATABASE_URI'] = get_database_uri()
-app.config['SQLALCHEMY_TRACK_MODIFICATIONS'] = False
-app.config['SECRET_KEY'] = os.getenv('SECRET_KEY', 'your_secret_key')
-app.config['SQLALCHEMY_ENGINE_OPTIONS'] = {
-    'pool_pre_ping': True,
-    'pool_recycle': 300,
-}
 
-db = SQLAlchemy(app)
-bcrypt = Bcrypt(app)
-login_manager = LoginManager(app)
-login_manager.login_view = 'login'
+@app.middleware("http")
+async def request_id_middleware(request: Request, call_next):
+    request_id = request.headers.get("X-Request-Id") or f"req_{uuid.uuid4().hex[:16]}"
+    request.state.request_id = request_id
+    response = await call_next(request)
+    response.headers["X-Request-Id"] = request_id
+    return response
 
-# User model
-class User(db.Model, UserMixin):
-    __tablename__ = "user"
-    id = db.Column(db.Integer, primary_key=True)
-    username = db.Column(db.String(50), unique=True, nullable=False)
-    password = db.Column(db.String(100), nullable=False)
 
-# Transactions model
-class Transaction(db.Model):
-    __tablename__ = "transactions"
-    id = db.Column(db.Integer, primary_key=True)
-    date = db.Column(db.DateTime, default=datetime.now)
-    category = db.Column(db.String(50), nullable=False)
-    amount = db.Column(db.Float, nullable=False)
-    type = db.Column(db.String(10), nullable=False)
-    user_id = db.Column(db.Integer, db.ForeignKey('user.id'), nullable=False)
+def _get_request_id(request: Request) -> str:
+    return getattr(request.state, "request_id", f"req_{uuid.uuid4().hex[:16]}")
 
-# Auto-create tables on startup/cold-start (in serverless, if __name__ == '__main__' is never executed)
-with app.app_context():
-    try:
-        db.create_all()
-    except Exception as e:
-        app.logger.warning(f"Database initialization notice: {e}")
 
-@app.route('/init-db')
-def init_db():
-    """Manual endpoint to verify or initialize database tables."""
-    try:
-        db.create_all()
-        return jsonify({
-            "status": "success",
-            "message": "Database tables ('user', 'transactions') created or verified successfully!"
-        })
-    except Exception as e:
-        return jsonify({
-            "status": "error",
-            "message": str(e)
-        }), 500
+# ---------------------------------------------------------------------------
+# Error handlers: every failure renders as {"error": {type, code, message, param, request_id}}
+# ---------------------------------------------------------------------------
 
-def calc(curr_bal, days_gone, expenses, days_left, save):
-    per_day_allowance = (curr_bal - save) / days_left
-    projected_expenses = expenses + (expenses / days_gone) * days_left
-    return per_day_allowance, projected_expenses
 
-@login_manager.user_loader
-def load_user(user_id):
-    return db.session.get(User, int(user_id))
-
-# Route to register a new user
-@app.route('/register', methods=['GET', 'POST'])
-def register():
-    if request.method == 'POST':
-        username = request.form['username'].strip()
-        raw_password = request.form['password']
-        password = bcrypt.generate_password_hash(raw_password).decode('utf-8')
-
-        new_user = User(username=username, password=password)
-        db.session.add(new_user)
-
-        try:
-            db.session.commit()
-            flash('Registration successful! Please log in.', 'success')
-            return redirect(url_for('login'))
-
-        except IntegrityError as e:
-            db.session.rollback()
-            err_msg = str(e)
-            if 'user_username_key' in err_msg or 'UNIQUE constraint' in err_msg or 'duplicate key' in err_msg:
-                flash('That username is already taken. Please choose another.', 'warning')
-            else:
-                flash('An unexpected database constraint error occurred. Please try again.', 'danger')
-            return render_template('register.html', username=username)
-
-        except Exception as e:
-            db.session.rollback()
-            app.logger.error(f"Error during registration: {e}")
-            flash(f'An error occurred: {str(e)}', 'danger')
-            return render_template('register.html', username=username)
-
-    # GET request
-    return render_template('register.html')
-
-# Route to log in a user
-@app.route('/login', methods=['GET', 'POST'])
-def login():
-    if request.method == 'POST':
-        username = request.form['username'].strip()
-        password = request.form['password']
-
-        try:
-            user = User.query.filter_by(username=username).first()
-            if user and bcrypt.check_password_hash(user.password, password):
-                login_user(user)
-                return redirect(url_for('index'))
-            else:
-                flash('Incorrect username or password. Please try again.', 'warning')
-                return render_template('login.html', username=username)
-        except Exception as e:
-            app.logger.error(f"Error during login: {e}")
-            flash(f'An error occurred: {str(e)}', 'danger')
-            return render_template('login.html', username=username)
-
-    # GET request
-    return render_template('login.html')
-
-# Route to log out a user
-@app.route('/logout')
-@login_required
-def logout():
-    logout_user()
-    return redirect(url_for('login'))
-
-# Route to display transactions and balance
-@app.route('/')
-@login_required
-def index():
-    date = datetime.now().strftime('%Y-%m-%d')
-    # Compute global balance and total count directly in DB
-    totals_query = text("""
-        SELECT
-            COALESCE(SUM(CASE WHEN type = 'income' THEN amount ELSE -amount END), 0) AS balance,
-            COUNT(*) AS total_count
-        FROM transactions
-        WHERE user_id = :user_id
-    """)
-    totals_row = db.session.execute(totals_query, {'user_id': current_user.id}).fetchone()
-    balance = round(float(totals_row[0]), 2)
-    total_count = int(totals_row[1])
-
-    return render_template(
-        'index.html',
-        date=date,
-        balance=balance,
-        total_count=total_count,
-        username=current_user.username
+@app.exception_handler(AxiomAPIError)
+async def handle_axiom_error(request: Request, exc: AxiomAPIError) -> JSONResponse:
+    req_id = _get_request_id(request)
+    headers = {"X-Request-Id": req_id, **exc.headers}
+    return JSONResponse(
+        status_code=exc.status_code,
+        content=exc.to_envelope(req_id),
+        headers=headers,
     )
 
-# Route to add a transaction
-@app.route('/add', methods=['POST'])
-@login_required
-def add_transaction():
-    category = request.form['category']
-    amount = float(request.form['amount'])
-    date_str = request.form.get('date')
-    if date_str:
-        try:
-            date = datetime.strptime(date_str, '%Y-%m-%d')
-        except ValueError:
-            date = datetime.now()
-    else:
-        date = datetime.now()
-    type = request.form['type']
-    new_transaction = Transaction(category=category, amount=amount, date=date, type=type, user_id=current_user.id)
-    db.session.add(new_transaction)
-    db.session.commit()
-    return redirect(url_for('index'))
 
-# Route to batch add multiple transactions for a specific date
-@app.route('/batch_add', methods=['POST'])
-@login_required
-def batch_add():
-    date_str = request.form.get('batch_date') or request.form.get('date')
-    if date_str:
-        try:
-            date = datetime.strptime(date_str, '%Y-%m-%d')
-        except (ValueError, TypeError):
-            date = datetime.now()
-    else:
-        date = datetime.now()
+@app.exception_handler(RequestValidationError)
+async def handle_validation_error(request: Request, exc: RequestValidationError) -> JSONResponse:
+    req_id = _get_request_id(request)
+    errors = exc.errors()
+    first = errors[0] if errors else {}
+    loc = first.get("loc", ())
+    param = ".".join(str(part) for part in loc if part not in ("body", "query", "path")) or None
+    msg = first.get("msg", "Request validation failed.")
+    return JSONResponse(
+        status_code=422,
+        content={
+            "error": {
+                "type": "invalid_request_error",
+                "code": "validation_error",
+                "message": msg,
+                "param": param,
+                "request_id": req_id,
+            }
+        },
+        headers={"X-Request-Id": req_id},
+    )
 
-    categories = request.form.getlist('category[]')
-    if not categories:
-        categories = request.form.getlist('category')
 
-    amounts = request.form.getlist('amount[]')
-    if not amounts:
-        amounts = request.form.getlist('amount')
+@app.exception_handler(StarletteHTTPException)
+async def handle_http_exception(request: Request, exc: StarletteHTTPException) -> JSONResponse:
+    req_id = _get_request_id(request)
+    err_type = "not_found_error" if exc.status_code == 404 else "invalid_request_error"
+    code = "resource_not_found" if exc.status_code == 404 else f"http_{exc.status_code}"
+    return JSONResponse(
+        status_code=exc.status_code,
+        content={
+            "error": {
+                "type": err_type,
+                "code": code,
+                "message": str(exc.detail),
+                "param": None,
+                "request_id": req_id,
+            }
+        },
+        headers={"X-Request-Id": req_id},
+    )
 
-    types = request.form.getlist('type[]')
-    if not types:
-        types = request.form.getlist('type')
 
-    added_count = 0
-    for cat, amt, typ in zip(categories, amounts, types):
-        cat_clean = str(cat).strip()
-        if not cat_clean:
-            continue
-        try:
-            amt_val = float(amt)
-        except (ValueError, TypeError):
-            continue
-        if amt_val <= 0:
-            continue
+@app.exception_handler(Exception)
+async def handle_unexpected_error(request: Request, exc: Exception) -> JSONResponse:
+    req_id = _get_request_id(request)
+    logger.exception("Unhandled error [%s]: %s", req_id, exc)
+    return JSONResponse(
+        status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+        content={
+            "error": {
+                "type": "api_error",
+                "code": "internal_server_error",
+                "message": "An unexpected internal error occurred.",
+                "param": None,
+                "request_id": req_id,
+            }
+        },
+        headers={"X-Request-Id": req_id},
+    )
 
-        typ_clean = str(typ).strip().lower()
-        if typ_clean not in ['income', 'expense']:
-            typ_clean = 'expense'
 
-        new_transaction = Transaction(
-            category=cat_clean[:50],
-            amount=amt_val,
-            date=date,
-            type=typ_clean,
-            user_id=current_user.id
+# ---------------------------------------------------------------------------
+# Health & Auth Routes
+# ---------------------------------------------------------------------------
+
+
+@app.get(
+    "/api/healthz",
+    response_model=HealthResponse,
+    tags=["system"],
+    responses={503: {"description": "Database unreachable"}},
+)
+def healthz(db: Session = Depends(get_db)) -> HealthResponse:
+    try:
+        db.execute(text("SELECT 1"))
+    except SQLAlchemyError as exc:
+        raise AxiomAPIError(
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+            error_type="api_error",
+            code="database_unavailable",
+            message="The database is not reachable.",
+        ) from exc
+    return HealthResponse(version=settings.app_version)
+
+
+app.include_router(auth_router)
+
+
+# ---------------------------------------------------------------------------
+# Ledger / Transaction CRUD Routes
+# ---------------------------------------------------------------------------
+
+
+def _compute_global_totals(db: Session, user_id: int) -> tuple:
+    """Return (balance, income, expense, row_count) aggregated inside the database.
+
+    SUM over MoneyNumeric stays exact on both dialects (NUMERIC on PostgreSQL,
+    integer cents on SQLite), so this never loads ledger rows into Python.
+    """
+    rows = db.execute(
+        select(
+            Transaction.type,
+            func.coalesce(func.sum(Transaction.amount), 0),
+            func.count(Transaction.id),
         )
-        db.session.add(new_transaction)
-        added_count += 1
+        .where(Transaction.user_id == user_id)
+        .group_by(Transaction.type)
+    ).all()
+    totals = {tx_type: (to_decimal(amount), count) for tx_type, amount, count in rows}
+    income, income_n = totals.get("income", (ZERO, 0))
+    expense, expense_n = totals.get("expense", (ZERO, 0))
+    return to_decimal(income - expense), income, expense, income_n + expense_n
 
-    if added_count > 0:
-        db.session.commit()
-        flash(f"Successfully added {added_count} transactions for {date.strftime('%b %d, %Y')}!", 'success')
-    else:
-        flash("No valid transactions found to add. Please check the entries.", 'warning')
 
-    return redirect(url_for('index'))
+def _escape_like(term: str) -> str:
+    """Escape LIKE wildcards so user input matches literally."""
+    return term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
-# Route to delete a transaction
-@app.route('/delete/<int:id>', methods=['GET', 'POST'])
-@login_required
-def delete_transaction(id):
-    transaction = db.session.get(Transaction, id)
-    if transaction and transaction.user_id == current_user.id:
-        db.session.delete(transaction)
-        db.session.commit()
-        if request.headers.get('X-Requested-With') == 'XMLHttpRequest' or request.is_json:
-            return jsonify({'success': True, 'id': id})
-    elif request.headers.get('X-Requested-With') == 'XMLHttpRequest' or request.is_json:
-        return jsonify({'error': 'Transaction not found'}), 404
-    return redirect(url_for('index'))
 
-# Route to edit a transaction (including editing the date)
-@app.route('/edit/<int:id>', methods=['POST'])
-@login_required
-def edit_transaction(id):
-    transaction = db.session.get(Transaction, id)
-    if not transaction or transaction.user_id != current_user.id:
-        if request.headers.get('X-Requested-With') == 'XMLHttpRequest' or request.is_json:
-            return jsonify({'error': 'Transaction not found'}), 404
-        return redirect(url_for('index'))
+def _validate_date_range(start_date: date | None, end_date: date | None) -> None:
+    if start_date and end_date and start_date > end_date:
+        raise AxiomAPIError(
+            status.HTTP_400_BAD_REQUEST,
+            error_type="invalid_request_error",
+            code="invalid_date_range",
+            message="start_date must be on or before end_date.",
+            param="start_date",
+        )
 
-    if request.is_json:
-        data = request.get_json()
-        category = data.get('category', '').strip()
-        amount = float(data.get('amount', 0))
-        tx_type = data.get('type', 'expense').strip().lower()
-        date_str = data.get('date')
-    else:
-        category = request.form.get('category', '').strip()
-        amount = float(request.form.get('amount', 0))
-        tx_type = request.form.get('type', 'expense').strip().lower()
-        date_str = request.form.get('date')
 
-    transaction.category = category[:50]
-    transaction.amount = amount
-    transaction.type = tx_type if tx_type in ['income', 'expense'] else 'expense'
-    if date_str:
-        try:
-            transaction.date = datetime.strptime(date_str, "%Y-%m-%d")
-        except ValueError:
-            pass
-    db.session.commit()
+@app.get(
+    "/api/v1/transactions",
+    response_model=PaginatedTransactionsResponse,
+    tags=["transactions"],
+)
+def list_transactions(
+    page: int = Query(default=1, ge=1),
+    per_page: int = Query(default=20, ge=1, le=100),
+    search: str | None = Query(default=None, max_length=100),
+    type: Literal["all", "income", "expense"] = Query(default="all"),
+    category: str | None = Query(default=None, max_length=50),
+    start_date: date | None = Query(default=None, description="Inclusive, YYYY-MM-DD"),
+    end_date: date | None = Query(default=None, description="Inclusive, YYYY-MM-DD"),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> PaginatedTransactionsResponse:
+    _validate_date_range(start_date, end_date)
+    stmt = select(Transaction).where(Transaction.user_id == current_user.id)
+    count_stmt = select(func.count(Transaction.id)).where(Transaction.user_id == current_user.id)
 
-    if request.headers.get('X-Requested-With') == 'XMLHttpRequest' or request.is_json:
-        return jsonify({'success': True, 'id': id})
-    return redirect(url_for('index'))
+    if search and search.strip():
+        pattern = f"%{_escape_like(search.strip().lower())}%"
+        stmt = stmt.where(func.lower(Transaction.category).like(pattern, escape="\\"))
+        count_stmt = count_stmt.where(func.lower(Transaction.category).like(pattern, escape="\\"))
 
-# Analysis Route
-@app.route('/analysis', endpoint='analysis')
-@login_required
-def analysis():
-    return render_template('analysis.html', username=current_user.username)
+    if type in ("income", "expense"):
+        stmt = stmt.where(Transaction.type == type)
+        count_stmt = count_stmt.where(Transaction.type == type)
 
-# API Route: Analytics Data Endpoint
-@app.route('/api/analysis/data', methods=['GET'])
-@login_required
-def api_analysis_data():
-    from api.analytics import get_analytics_data
-    start_date = request.args.get('start_date')
-    end_date = request.args.get('end_date')
-    categories = request.args.getlist('categories[]')
-    if not categories and request.args.get('categories'):
-        categories = [c.strip() for c in request.args.get('categories').split(',') if c.strip()]
-    tx_type = request.args.get('type', 'all')
-    compare_m1 = request.args.get('compare_m1')
-    compare_m2 = request.args.get('compare_m2')
+    if category and category.strip():
+        stmt = stmt.where(Transaction.category == category.strip())
+        count_stmt = count_stmt.where(Transaction.category == category.strip())
 
-    data = get_analytics_data(
-        db=db,
+    if start_date:
+        s_dt = datetime(start_date.year, start_date.month, start_date.day)
+        stmt = stmt.where(Transaction.date >= s_dt)
+        count_stmt = count_stmt.where(Transaction.date >= s_dt)
+
+    if end_date:
+        e_dt = datetime(end_date.year, end_date.month, end_date.day, 23, 59, 59, 999999)
+        stmt = stmt.where(Transaction.date <= e_dt)
+        count_stmt = count_stmt.where(Transaction.date <= e_dt)
+
+    total_count = int(db.execute(count_stmt).scalar_one() or 0)
+    total_pages = max(1, math.ceil(total_count / per_page)) if total_count > 0 else 1
+    effective_page = min(page, total_pages)
+    offset = (effective_page - 1) * per_page
+
+    rows = (
+        db.execute(
+            stmt.order_by(Transaction.date.desc(), Transaction.id.desc()).limit(per_page).offset(offset)
+        )
+        .scalars()
+        .all()
+    )
+
+    global_balance, global_income, global_expense, total_records = _compute_global_totals(db, current_user.id)
+
+    return PaginatedTransactionsResponse(
+        items=[serialize_transaction(tx) for tx in rows],
+        page=effective_page,
+        per_page=per_page,
+        total_count=total_count,
+        total_pages=total_pages,
+        global_balance=global_balance,
+        global_balance_cents=decimal_to_cents(global_balance),
+        global_income=global_income,
+        global_income_cents=decimal_to_cents(global_income),
+        global_expense=global_expense,
+        global_expense_cents=decimal_to_cents(global_expense),
+        total_records=total_records,
+    )
+
+
+@app.post(
+    "/api/v1/transactions",
+    response_model=TransactionOut,
+    status_code=status.HTTP_201_CREATED,
+    tags=["transactions"],
+)
+def create_transaction(
+    payload: TransactionCreate,
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    endpoint = "POST /api/v1/transactions"
+    key = validate_idempotency_key(idempotency_key)
+    payload_hash = compute_payload_hash(payload.model_dump(mode="json")) if key else None
+
+    if key and payload_hash:
+        replay = lookup_idempotency_replay(
+            db,
+            user_id=current_user.id,
+            idempotency_key=key,
+            endpoint=endpoint,
+            payload_hash=payload_hash,
+        )
+        if replay is not None:
+            saved_status, saved_body = replay
+            return JSONResponse(
+                status_code=saved_status,
+                content=saved_body,
+                headers={"X-Idempotent-Replayed": "true"},
+            )
+
+    tx = Transaction(
+        user_id=current_user.id,
+        date=datetime(payload.date.year, payload.date.month, payload.date.day),
+        category=payload.category,
+        amount=payload.amount,
+        type=payload.type,
+    )
+    db.add(tx)
+    db.flush()
+
+    out = serialize_transaction(tx)
+    response_body = jsonable_encoder(out)
+
+    if key and payload_hash:
+        store_idempotency_record(
+            db,
+            user_id=current_user.id,
+            idempotency_key=key,
+            endpoint=endpoint,
+            payload_hash=payload_hash,
+            status_code=status.HTTP_201_CREATED,
+            response_body=response_body,
+        )
+
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        if key and payload_hash:
+            saved_status, saved_body = resolve_idempotency_race(
+                db,
+                user_id=current_user.id,
+                idempotency_key=key,
+                endpoint=endpoint,
+                payload_hash=payload_hash,
+                exc=exc,
+            )
+            return JSONResponse(
+                status_code=saved_status,
+                content=saved_body,
+                headers={"X-Idempotent-Replayed": "true"},
+            )
+        raise
+
+    return out
+
+
+@app.post(
+    "/api/v1/transactions/batch",
+    response_model=BatchTransactionResponse,
+    status_code=status.HTTP_201_CREATED,
+    tags=["transactions"],
+)
+def batch_create_transactions(
+    payload: BatchTransactionCreate,
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    endpoint = "POST /api/v1/transactions/batch"
+    key = validate_idempotency_key(idempotency_key)
+    payload_hash = compute_payload_hash(payload.model_dump(mode="json")) if key else None
+
+    if key and payload_hash:
+        replay = lookup_idempotency_replay(
+            db,
+            user_id=current_user.id,
+            idempotency_key=key,
+            endpoint=endpoint,
+            payload_hash=payload_hash,
+        )
+        if replay is not None:
+            saved_status, saved_body = replay
+            return JSONResponse(
+                status_code=saved_status,
+                content=saved_body,
+                headers={"X-Idempotent-Replayed": "true"},
+            )
+
+    created: list[Transaction] = []
+    for item in payload.transactions:
+        tx = Transaction(
+            user_id=current_user.id,
+            date=datetime(item.date.year, item.date.month, item.date.day),
+            category=item.category,
+            amount=item.amount,
+            type=item.type,
+        )
+        db.add(tx)
+        created.append(tx)
+
+    db.flush()
+    out = BatchTransactionResponse(
+        inserted_count=len(created),
+        transactions=[serialize_transaction(t) for t in created],
+    )
+    response_body = jsonable_encoder(out)
+
+    if key and payload_hash:
+        store_idempotency_record(
+            db,
+            user_id=current_user.id,
+            idempotency_key=key,
+            endpoint=endpoint,
+            payload_hash=payload_hash,
+            status_code=status.HTTP_201_CREATED,
+            response_body=response_body,
+        )
+
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        if key and payload_hash:
+            saved_status, saved_body = resolve_idempotency_race(
+                db,
+                user_id=current_user.id,
+                idempotency_key=key,
+                endpoint=endpoint,
+                payload_hash=payload_hash,
+                exc=exc,
+            )
+            return JSONResponse(
+                status_code=saved_status,
+                content=saved_body,
+                headers={"X-Idempotent-Replayed": "true"},
+            )
+        raise
+
+    return out
+
+
+@app.post(
+    "/api/v1/transactions/import",
+    response_model=ImportSummaryResponse,
+    tags=["statements"],
+)
+async def import_statement(
+    file: UploadFile = File(...),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> ImportSummaryResponse:
+    content = await file.read()
+    return import_statement_bytes(
+        db,
+        user_id=current_user.id,
+        filename=file.filename or "",
+        content=content,
+    )
+
+
+@app.get("/api/v1/transactions/export", tags=["statements"])
+def export_transactions(
+    format: Literal["csv", "xlsx"] = Query(default="csv"),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> Response:
+    content, media_type, filename = export_transactions_payload(
+        db,
+        user_id=current_user.id,
+        export_format=format,
+    )
+    return Response(
+        content=content,
+        media_type=media_type,
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+def _get_owned_transaction(db: Session, user_id: int, transaction_id: int) -> Transaction:
+    tx = db.execute(
+        select(Transaction).where(
+            Transaction.id == transaction_id,
+            Transaction.user_id == user_id,
+        )
+    ).scalar_one_or_none()
+    if tx is None:
+        raise AxiomAPIError(
+            status.HTTP_404_NOT_FOUND,
+            error_type="not_found_error",
+            code="transaction_not_found",
+            message=f"Transaction {transaction_id} was not found.",
+            param="transaction_id",
+        )
+    return tx
+
+
+@app.get(
+    "/api/v1/transactions/{transaction_id}",
+    response_model=TransactionOut,
+    tags=["transactions"],
+)
+def get_transaction(
+    transaction_id: int,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> TransactionOut:
+    tx = _get_owned_transaction(db, current_user.id, transaction_id)
+    return serialize_transaction(tx)
+
+
+@app.patch(
+    "/api/v1/transactions/{transaction_id}",
+    response_model=TransactionOut,
+    tags=["transactions"],
+)
+def update_transaction(
+    transaction_id: int,
+    payload: TransactionUpdate,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> TransactionOut:
+    tx = _get_owned_transaction(db, current_user.id, transaction_id)
+    if payload.date is not None:
+        tx.date = datetime(payload.date.year, payload.date.month, payload.date.day)
+    if payload.category is not None:
+        tx.category = payload.category
+    if payload.amount is not None:
+        tx.amount = payload.amount
+    if payload.type is not None:
+        tx.type = payload.type
+    db.commit()
+    db.refresh(tx)
+    return serialize_transaction(tx)
+
+
+@app.delete(
+    "/api/v1/transactions/{transaction_id}",
+    response_model=DeleteTransactionResponse,
+    tags=["transactions"],
+)
+def delete_transaction(
+    transaction_id: int,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> DeleteTransactionResponse:
+    tx = _get_owned_transaction(db, current_user.id, transaction_id)
+    db.delete(tx)
+    db.commit()
+    return DeleteTransactionResponse(deleted=True, id=transaction_id)
+
+
+# ---------------------------------------------------------------------------
+# Analytics & Projection Routes
+# ---------------------------------------------------------------------------
+
+
+@app.get(
+    "/api/v1/analytics",
+    response_model=AnalyticsResponse,
+    tags=["analytics"],
+)
+def get_analytics(
+    start_date: date | None = Query(default=None, description="Inclusive, YYYY-MM-DD"),
+    end_date: date | None = Query(default=None, description="Inclusive, YYYY-MM-DD"),
+    categories: str | None = Query(default=None, description="Comma-separated category names"),
+    type: Literal["all", "income", "expense"] = Query(default="all"),
+    compare_m1: str | None = Query(default=None, pattern=r"^\d{4}-(0[1-9]|1[0-2])$"),
+    compare_m2: str | None = Query(default=None, pattern=r"^\d{4}-(0[1-9]|1[0-2])$"),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> AnalyticsResponse:
+    _validate_date_range(start_date, end_date)
+    cat_list = [c.strip() for c in categories.split(",") if c.strip()] if categories else None
+    return get_analytics_data(
+        db,
         user_id=current_user.id,
         start_date=start_date,
         end_date=end_date,
-        categories=categories,
-        tx_type=tx_type,
+        categories=cat_list,
+        tx_type=type,
         compare_m1=compare_m1,
-        compare_m2=compare_m2
-    )
-    return jsonify(data)
-
-# API Route: Analytics Categories
-@app.route('/api/analysis/categories', methods=['GET'])
-@login_required
-def api_analysis_categories():
-    from api.analytics import get_analytics_categories
-    categories = get_analytics_categories(db, current_user.id)
-    return jsonify(categories)
-
-# API Route: Paginated Transactions for Dashboard
-@app.route('/api/transactions/paginated', methods=['GET'])
-@login_required
-def get_paginated_transactions():
-    try:
-        page = max(int(request.args.get('page', 1)), 1)
-    except (ValueError, TypeError):
-        page = 1
-
-    try:
-        per_page = int(request.args.get('per_page', 20))
-        if per_page not in [10, 20, 50, 100]:
-            per_page = 20
-    except (ValueError, TypeError):
-        per_page = 20
-
-    search = request.args.get('search', '').strip()
-    tx_type = request.args.get('type', 'all').strip().lower()
-    category = request.args.get('category', '').strip()
-
-    conditions = ["user_id = :user_id"]
-    params = {'user_id': current_user.id}
-
-    if search:
-        conditions.append("LOWER(category) LIKE :search")
-        params['search'] = f"%{search.lower()}%"
-
-    if tx_type in ['income', 'expense']:
-        conditions.append("type = :tx_type")
-        params['tx_type'] = tx_type
-
-    if category:
-        conditions.append("category = :category")
-        params['category'] = category
-
-    where_sql = " AND ".join(conditions)
-
-    # 1. Total filtered records
-    count_query = text(f"SELECT COUNT(*) FROM transactions WHERE {where_sql}")
-    total_count = db.session.execute(count_query, params).scalar() or 0
-
-    total_pages = max(1, (total_count + per_page - 1) // per_page)
-    if page > total_pages and total_count > 0:
-        page = total_pages
-
-    offset = (page - 1) * per_page
-    params['limit'] = per_page
-    params['offset'] = offset
-
-    # 2. Paginated rows with consistent tie-breaking ordering: date DESC, id DESC
-    dialect = db.session.get_bind().dialect.name
-    date_fmt = "to_char(date, 'YYYY-MM-DD')" if dialect == 'postgresql' else "strftime('%Y-%m-%d', date)"
-
-    rows_query = text(f"""
-        SELECT id, {date_fmt} AS date_str, category, amount, type
-        FROM transactions
-        WHERE {where_sql}
-        ORDER BY date DESC, id DESC
-        LIMIT :limit OFFSET :offset
-    """)
-    rows = db.session.execute(rows_query, params).fetchall()
-
-    tx_list = [{
-        'id': r[0],
-        'date': str(r[1]),
-        'category': r[2],
-        'amount': float(r[3]),
-        'type': r[4]
-    } for r in rows]
-
-    # 3. Global Dashboard Totals (across ALL records for this user)
-    global_query = text("""
-        SELECT
-            COALESCE(SUM(CASE WHEN type = 'income' THEN amount ELSE -amount END), 0) AS balance,
-            COALESCE(SUM(CASE WHEN type = 'income' THEN amount ELSE 0 END), 0) AS total_income,
-            COALESCE(SUM(CASE WHEN type = 'expense' THEN amount ELSE 0 END), 0) AS total_expense,
-            COUNT(*) AS total_records
-        FROM transactions
-        WHERE user_id = :user_id
-    """)
-    global_row = db.session.execute(global_query, {'user_id': current_user.id}).fetchone()
-
-    return jsonify({
-        'transactions': tx_list,
-        'page': page,
-        'per_page': per_page,
-        'total_count': total_count,
-        'total_pages': total_pages,
-        'global_balance': round(float(global_row[0]), 2),
-        'global_income': round(float(global_row[1]), 2),
-        'global_expense': round(float(global_row[2]), 2),
-        'total_records': int(global_row[3])
-    })
-
-# API Route for transactions (backward-compatible)
-@app.route('/api/transactions', methods=['GET'])
-@login_required
-def get_transactions():
-    transactions = db.session.execute(
-        text('SELECT * FROM "transactions" WHERE user_id = :user_id ORDER BY date DESC, id DESC'),
-        {'user_id': current_user.id}
-    ).fetchall()
-    transactions_list = [{
-        'id': t.id, 'date': t.date.strftime('%Y-%m-%d'), 'category': t.category,
-        'amount': t.amount, 'type': t.type
-    } for t in transactions]
-    return jsonify(transactions_list)
-
-UPLOAD_FOLDER = os.path.join(tempfile.gettempdir(), 'uploads')
-ALLOWED_EXTENSIONS = {'xls', 'xlsx'}
-app.config['UPLOAD_FOLDER'] = UPLOAD_FOLDER
-
-def allowed_file(filename):
-    return '.' in filename and filename.rsplit('.', 1)[1].lower() in ALLOWED_EXTENSIONS
-
-def process_xlsx(file_source):
-    df = pd.read_excel(file_source, header=0)
-    df.columns = df.columns.str.strip()
-    df['Date'] = pd.to_datetime(df['Date'], errors='coerce', format='%d/%m/%y')
-    df = df.dropna(subset=['Date'])
-
-    transactions = []
-    for _, row in df.iterrows():
-        try:
-            date = row['Date']
-            category = row['Narration']
-            withdrawal = row['Withdrawal Amt.'] if not pd.isna(row['Withdrawal Amt.']) else 0
-            deposit = row['Deposit Amt.'] if not pd.isna(row['Deposit Amt.']) else 0
-
-            if withdrawal > 0:
-                amount = withdrawal
-                txn_type = "expense"
-            else:
-                amount = deposit
-                txn_type = "income"
-
-            transactions.append({
-                'date': date,
-                'category': category,
-                'amount': amount,
-                'type': txn_type
-            })
-        except Exception as e:
-            print(f"Error processing row: {row}\nError: {e}")
-
-    return transactions
-
-
-@app.route('/upload', methods=['POST'])
-@login_required
-def upload_transactions():
-    if 'file' not in request.files:
-        flash('No file uploaded', 'error')
-        return redirect(request.url)
-
-    file = request.files['file']
-    if file.filename == '' or not allowed_file(file.filename):
-        flash('No selected file or unsupported file type. Please upload .xls or .xlsx.', 'error')
-        return redirect(request.url)
-
-    try:
-        # Read in memory using BytesIO to remain compatible with Vercel serverless read-only filesystem
-        file_bytes = io.BytesIO(file.read())
-        df = pd.read_excel(file_bytes)
-
-        # Ensure column names are clean
-        df.columns = df.columns.str.strip()
-
-        transactions = []
-        for _, row in df.iterrows():
-            try:
-                date = pd.to_datetime(row['Date'], format='%d/%m/%y', errors='coerce')
-                if pd.isna(date):
-                    continue
-
-                narration = str(row.get('Narration', '')).strip()
-                withdrawal = row.get('Withdrawal Amt.', 0) if not pd.isna(row.get('Withdrawal Amt.', 0)) else 0
-                deposit = row.get('Deposit Amt.', 0) if not pd.isna(row.get('Deposit Amt.', 0)) else 0
-
-                amount = deposit if deposit > 0 else withdrawal
-                trans_type = "income" if deposit > 0 else "expense"
-
-                transaction = Transaction(
-                    date=date,
-                    category=narration[:50],
-                    amount=float(amount),
-                    type=trans_type,
-                    user_id=current_user.id
-                )
-
-                db.session.add(transaction)
-                transactions.append(transaction)
-
-            except Exception as e:
-                print(f"Error processing row: {row}\nError: {e}")
-
-        if not transactions:
-            flash("No valid transactions found in the file.", "warning")
-            return redirect(url_for('index'))
-
-        db.session.commit()
-        flash("Transactions uploaded successfully!", "success")
-        return redirect(url_for('index'))
-
-    except Exception as e:
-        db.session.rollback()
-        app.logger.error(f"Error during upload: {e}")
-        flash(f"An error occurred: {e}", "danger")
-        return redirect(url_for('index'))
-
-# Route for downloading all transactions (CSV or Excel)
-@app.route('/download', methods=['GET','POST'])
-@login_required
-def download():
-    return render_template('download.html', username=current_user.username)
-
-@app.route('/download_transactions', methods=['POST'])
-@login_required
-def download_transactions():
-    filetype = request.form.get('filetype', 'csv').lower()
-    transactions = db.session.execute(
-        text('SELECT * FROM "transactions" WHERE user_id = :user_id ORDER BY date DESC'),
-        {'user_id': current_user.id}
-    ).fetchall()
-
-    if filetype in ['excel', 'xlsx']:
-        # Prepare data for Excel
-        data = [{
-            'ID': t.id,
-            'Date': t.date.strftime('%Y-%m-%d') if hasattr(t.date, 'strftime') else t.date,
-            'Category': t.category,
-            'Amount': t.amount,
-            'Type': t.type
-        } for t in transactions]
-        df = pd.DataFrame(data)
-        output = io.BytesIO()
-        with pd.ExcelWriter(output, engine='xlsxwriter') as writer:
-            df.to_excel(writer, index=False, sheet_name='Transactions')
-        output.seek(0)
-        return Response(
-            output.getvalue(),
-            mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            headers={"Content-Disposition": "attachment;filename=transactions.xlsx"}
-        )
-    else:
-        # Default: CSV
-        output = io.StringIO()
-        writer = csv.writer(output)
-        writer.writerow(['ID', 'Date', 'Category', 'Amount', 'Type'])
-        for t in transactions:
-            writer.writerow([
-                t.id,
-                t.date.strftime('%Y-%m-%d') if hasattr(t.date, 'strftime') else t.date,
-                t.category,
-                t.amount,
-                t.type
-            ])
-        output.seek(0)
-        return Response(
-            output.getvalue(),
-            mimetype="text/csv",
-            headers={"Content-Disposition": "attachment;filename=transactions.csv"}
-        )
-
-# Route for calculator page
-@app.route('/calculate', methods=['GET', 'POST'])
-@login_required
-def calculate():
-    result = None
-    error = None
-    days_gone = 1  # default
-    days_left = None
-    # Get transactions for the current user
-    transactions = db.session.execute(
-        text('SELECT * FROM "transactions" WHERE user_id = :user_id ORDER BY date DESC'),
-        {'user_id': current_user.id}
-    ).fetchall()
-    balance = sum(t.amount if t.type == 'income' else -t.amount for t in transactions)
-
-    # Filter expenses for only the current month
-    now = datetime.now()
-    expenses = sum(
-        t.amount for t in transactions
-        if t.type == 'expense' and t.date.year == now.year and t.date.month == now.month
-    )
-    if request.method == 'POST':
-        try:
-            days_gone = datetime.now().date().day
-            # Default days_left is 30 - days_gone, unless user provided a value
-            days_left = request.form.get('days_left')
-            if days_left is None or days_left == '':
-                days_left = 30 - days_gone
-            else:
-                days_left = int(days_left)
-
-            save = float(request.form.get('save', 0))
-            per_day_allowance, projected_expenses = calc(balance, days_gone, expenses, days_left, save)
-            result = {
-                'per_day_allowance': round(per_day_allowance, 2),
-                'projected_expenses': round(projected_expenses, 2)
-            }
-        except Exception as e:
-            error = f"Error: {e}"
-    else:
-        days_gone = datetime.now().date().day
-        days_left = 30 - days_gone
-
-    return render_template(
-        'calculate.html',
-        username=current_user.username,
-        result=result,
-        error=error,
-        days_left=days_left,
-        balance=balance,
-        expenses=expenses
+        compare_m2=compare_m2,
     )
 
-if __name__ == '__main__':
-    with app.app_context():
-        db.create_all()
-    app.run(debug=True)
+
+@app.get(
+    "/api/v1/analytics/categories",
+    response_model=list[str],
+    tags=["analytics"],
+)
+def list_analytics_categories(
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> list[str]:
+    return get_analytics_categories(db, current_user.id)
+
+
+@app.post(
+    "/api/v1/analytics/projection",
+    response_model=ProjectionResponse,
+    tags=["analytics"],
+)
+def run_projection(
+    payload: ProjectionRequest,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> ProjectionResponse:
+    return calculate_projection(db, user_id=current_user.id, payload=payload)
+
+
+# ---------------------------------------------------------------------------
+# Static SPA Fallback (when frontend/dist is built)
+# ---------------------------------------------------------------------------
+
+
+if FRONTEND_DIST.exists() and (FRONTEND_DIST / "index.html").exists():
+    assets_dir = FRONTEND_DIST / "assets"
+    if assets_dir.exists():
+        app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="spa-assets")
+
+    @app.get("/{full_path:path}", include_in_schema=False)
+    def serve_spa(full_path: str):
+        if full_path.startswith("api/"):
+            raise AxiomAPIError(
+                status.HTTP_404_NOT_FOUND,
+                error_type="not_found_error",
+                code="route_not_found",
+                message=f"API route '/{full_path}' does not exist.",
+            )
+        candidate = (FRONTEND_DIST / full_path).resolve()
+        if full_path and candidate.is_file() and str(candidate).startswith(str(FRONTEND_DIST.resolve())):
+            return FileResponse(str(candidate))
+        return FileResponse(str(FRONTEND_DIST / "index.html"))
