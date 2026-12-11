@@ -1,4 +1,4 @@
-# Runtime dependencies (installed by Vercel for the serverless function).
+# Runtime dependencies. Vercel installs from pyproject.toml; keep the two identical.
 fastapi>=0.115.0
 sqlalchemy>=2.0.30
 pydantic>=2.8.0

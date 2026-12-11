@@ -3,6 +3,21 @@ name = "axiom-finance-analysis-tool"
 version = "2.0.0"
 description = "Axiom: Decimal-exact financial ledger & analytics API (FastAPI + PostgreSQL/Supabase + React)"
 requires-python = ">=3.11"
+# Vercel's Python builder installs from this list (it ignores requirements.txt
+# when a pyproject.toml exists). Keep it identical to requirements.txt;
+# tests/test_dependency_manifests.py fails if the two drift apart.
+dependencies = [
+    "fastapi>=0.115.0",
+    "sqlalchemy>=2.0.30",
+    "pydantic>=2.8.0",
+    "bcrypt>=4.2.0",
+    "PyJWT>=2.9.0",
+    "python-multipart>=0.0.12",
+    "psycopg[binary]>=3.2.0",
+    "pandas>=2.2.0",
+    "openpyxl>=3.1.5",
+    "xlrd>=2.0.1",
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
