@@ -1,0 +1,36 @@
+[project]
+name = "axiom-finance-analysis-tool"
+version = "2.0.0"
+description = "Axiom: Decimal-exact financial ledger & analytics API (FastAPI + PostgreSQL/Supabase + React)"
+requires-python = ">=3.11"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
+filterwarnings = [
+    # Starlette renamed the 422 constant; we use the numeric code directly.
+    "ignore:'HTTP_422_UNPROCESSABLE_ENTITY' is deprecated:DeprecationWarning",
+]
+
+[tool.ruff]
+line-length = 110
+target-version = "py311"
+extend-exclude = ["moop", "frontend", "instance"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "SIM"]
+# Ternaries are not always clearer than an if/else block.
+ignore = ["SIM108"]
+
+[tool.ruff.lint.flake8-bugbear]
+# FastAPI dependency-injection markers are evaluated once by design.
+extend-immutable-calls = [
+    "fastapi.Depends",
+    "fastapi.Query",
+    "fastapi.Header",
+    "fastapi.File",
+    "fastapi.params.Depends",
+]
+
+[tool.ruff.lint.isort]
+known-first-party = ["api"]

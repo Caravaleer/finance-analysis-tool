@@ -1,562 +1,565 @@
+"""Exact Decimal-precision analytics and burn-rate projection engine for Axiom.
+
+All queries are strictly scoped by user_id and use Python Decimal for every
+monetary summation, ratio, running balance, and projection calculation.
 """
-Analytics & Aggregation Engine for Personal Finance Tracker.
-Performs server-side and database-level aggregations scoped strictly by user_id.
-Supports PostgreSQL (Supabase) with compatibility fallback for SQLite.
-"""
 
-from datetime import datetime, timedelta
-from sqlalchemy import text
+from __future__ import annotations
 
+from collections import defaultdict
+from collections.abc import Iterable
+from datetime import UTC, datetime, timedelta
+from datetime import date as dt_date
+from decimal import Decimal
 
-def get_month_expr(dialect_name):
-    """Returns database-specific SQL expression to extract YYYY-MM."""
-    if dialect_name == 'postgresql':
-        return "to_char(date, 'YYYY-MM')"
-    return "strftime('%Y-%m', date)"
+from sqlalchemy import select
+from sqlalchemy.orm import Session
 
+from api.models import Transaction
+from api.money import (
+    CENT,
+    ZERO,
+    decimal_to_cents,
+    format_money,
+    pct_change,
+    pct_of,
+    safe_divide,
+    to_decimal,
+)
+from api.schemas import (
+    AnalyticsResponse,
+    AnalyticsSummary,
+    AvgTransactionItem,
+    CategoryBreakdownItem,
+    CumulativePoint,
+    DayOfWeekPoint,
+    FinancialInsight,
+    MoMCategoryPoint,
+    MoMComparison,
+    MonthlyPoint,
+    ProjectionRequest,
+    ProjectionResponse,
+    TransactionOut,
+)
 
-def get_date_str_expr(dialect_name):
-    """Returns database-specific SQL expression to extract YYYY-MM-DD."""
-    if dialect_name == 'postgresql':
-        return "to_char(date, 'YYYY-MM-DD')"
-    return "strftime('%Y-%m-%d', date)"
-
-
-def get_dow_expr(dialect_name):
-    """
-    Returns day-of-week integer (1=Monday ... 7=Sunday).
-    PostgreSQL: extract(isodow from date) -> 1..7
-    SQLite: (cast(strftime('%w', date) as integer) + 6) % 7 + 1 -> 1..7
-    """
-    if dialect_name == 'postgresql':
-        return "EXTRACT(ISODOW FROM date)::INTEGER"
-    return "(((CAST(strftime('%w', date) AS INTEGER) + 6) % 7) + 1)"
-
-
-def get_analytics_categories(db, user_id):
-    """Returns sorted list of distinct categories logged by the user."""
-    query = text("""
-        SELECT DISTINCT category
-        FROM transactions
-        WHERE user_id = :user_id AND category IS NOT NULL AND TRIM(category) != ''
-        ORDER BY category ASC
-    """)
-    rows = db.session.execute(query, {'user_id': user_id}).fetchall()
-    return [r[0] for r in rows]
+DOW_NAMES = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
 
 
-def get_analytics_data(db, user_id, start_date=None, end_date=None, categories=None, tx_type='all', compare_m1=None, compare_m2=None):
-    """
-    Computes all analytical aggregations in the database scoped to current user.
-    Returns a consolidated payload of KPIs, charts data, and rule-based insights.
-    """
-    dialect = db.session.get_bind().dialect.name
-    month_expr = get_month_expr(dialect)
-    date_str_expr = get_date_str_expr(dialect)
-    dow_expr = get_dow_expr(dialect)
+def serialize_transaction(tx: Transaction) -> TransactionOut:
+    """Serialize ORM Transaction into TransactionOut with exact Decimal and minor-unit cents."""
+    amount_dec = to_decimal(tx.amount)
+    date_str = tx.date.strftime("%Y-%m-%d") if hasattr(tx.date, "strftime") else str(tx.date)[:10]
+    return TransactionOut(
+        id=tx.id,
+        date=date_str,
+        category=tx.category,
+        amount=amount_dec,
+        amount_cents=decimal_to_cents(amount_dec),
+        type=tx.type,  # type: ignore[arg-type]
+    )
 
-    # 1. Base Filter Conditions
-    conditions = ["user_id = :user_id"]
-    params = {'user_id': user_id}
 
-    # Date boundaries
-    parsed_start = None
-    parsed_end = None
-    if start_date:
-        try:
-            parsed_start = datetime.strptime(start_date, '%Y-%m-%d')
-            conditions.append("date >= :start_date")
-            params['start_date'] = parsed_start
-        except (ValueError, TypeError):
-            pass
+def get_analytics_categories(db: Session, user_id: int) -> list[str]:
+    """Return sorted distinct categories for the authenticated user."""
+    rows = (
+        db.execute(
+            select(Transaction.category)
+            .where(Transaction.user_id == user_id)
+            .distinct()
+            .order_by(Transaction.category.asc())
+        )
+        .scalars()
+        .all()
+    )
+    return [c.strip() for c in rows if c and c.strip()]
 
-    if end_date:
-        try:
-            # End of day 23:59:59
-            parsed_end = datetime.strptime(end_date, '%Y-%m-%d').replace(hour=23, minute=59, second=59)
-            conditions.append("date <= :end_date")
-            params['end_date'] = parsed_end
-        except (ValueError, TypeError):
-            pass
 
-    # Category filter
-    if categories and isinstance(categories, list) and len(categories) > 0:
-        cat_placeholders = []
-        for idx, cat in enumerate(categories):
-            p_name = f"cat_{idx}"
-            cat_placeholders.append(f":{p_name}")
-            params[p_name] = cat
-        conditions.append(f"category IN ({', '.join(cat_placeholders)})")
+def _parse_iso_date(raw: str | dt_date | None) -> dt_date | None:
+    if raw is None or raw == "":
+        return None
+    if isinstance(raw, datetime):
+        return raw.date()
+    if isinstance(raw, dt_date):
+        return raw
+    try:
+        return datetime.strptime(raw.strip(), "%Y-%m-%d").date()
+    except (ValueError, TypeError):
+        return None
 
-    # Transaction type filter
-    if tx_type in ['income', 'expense']:
-        conditions.append("type = :tx_type")
-        params['tx_type'] = tx_type
 
-    where_clause = " AND ".join(conditions)
+def _filter_transactions(
+    db: Session,
+    *,
+    user_id: int,
+    start_dt: datetime | None = None,
+    end_dt: datetime | None = None,
+    categories: list[str] | None = None,
+    tx_type: str = "all",
+) -> list[Transaction]:
+    stmt = select(Transaction).where(Transaction.user_id == user_id)
+    if start_dt is not None:
+        stmt = stmt.where(Transaction.date >= start_dt)
+    if end_dt is not None:
+        stmt = stmt.where(Transaction.date <= end_dt)
+    if categories:
+        stmt = stmt.where(Transaction.category.in_(categories))
+    if tx_type in ("income", "expense"):
+        stmt = stmt.where(Transaction.type == tx_type)
+    stmt = stmt.order_by(Transaction.date.asc(), Transaction.id.asc())
+    return list(db.execute(stmt).scalars().all())
 
-    # =========================================================================
-    # A. Summary KPIs in Filtered Range
-    # =========================================================================
-    kpi_query = text(f"""
-        SELECT
-            COALESCE(SUM(CASE WHEN type = 'income' THEN amount ELSE 0 END), 0) AS total_income,
-            COALESCE(SUM(CASE WHEN type = 'expense' THEN amount ELSE 0 END), 0) AS total_expense,
-            COUNT(*) AS total_count,
-            COUNT(DISTINCT {month_expr}) AS active_months,
-            MIN(date) AS min_date,
-            MAX(date) AS max_date
-        FROM transactions
-        WHERE {where_clause}
-    """)
-    kpi_row = db.session.execute(kpi_query, params).fetchone()
 
-    total_income = float(kpi_row[0] or 0)
-    total_expense = float(kpi_row[1] or 0)
-    total_tx_count = int(kpi_row[2] or 0)
-    active_months = max(int(kpi_row[3] or 1), 1)
-    min_date = kpi_row[4]
-    max_date = kpi_row[5]
+def get_analytics_data(
+    db: Session,
+    *,
+    user_id: int,
+    start_date: str | dt_date | None = None,
+    end_date: str | dt_date | None = None,
+    categories: list[str] | None = None,
+    tx_type: str = "all",
+    compare_m1: str | None = None,
+    compare_m2: str | None = None,
+) -> AnalyticsResponse:
+    """Compute filtered KPIs, chart datasets, MoM comparison, and rule-based insights."""
+    parsed_start = _parse_iso_date(start_date)
+    parsed_end = _parse_iso_date(end_date)
 
-    net_savings = total_income - total_expense
-    savings_rate = round((net_savings / total_income * 100), 1) if total_income > 0 else 0.0
-    avg_monthly_spend = round(total_expense / active_months, 2)
+    start_dt = (
+        datetime(parsed_start.year, parsed_start.month, parsed_start.day, 0, 0, 0) if parsed_start else None
+    )
+    end_dt = (
+        datetime(parsed_end.year, parsed_end.month, parsed_end.day, 23, 59, 59, 999999)
+        if parsed_end
+        else None
+    )
 
-    # Highest spend category
-    top_cat_query = text(f"""
-        SELECT category, SUM(amount) AS total
-        FROM transactions
-        WHERE {where_clause} AND type = 'expense'
-        GROUP BY category
-        ORDER BY total DESC
-        LIMIT 1
-    """)
-    top_cat_row = db.session.execute(top_cat_query, params).fetchone()
-    highest_spend_category = top_cat_row[0] if top_cat_row else "None"
-    highest_spend_amount = float(top_cat_row[1]) if top_cat_row else 0.0
+    txs = _filter_transactions(
+        db,
+        user_id=user_id,
+        start_dt=start_dt,
+        end_dt=end_dt,
+        categories=categories,
+        tx_type=tx_type,
+    )
 
-    # Period-over-period comparison (matching previous time duration)
-    prev_change_expense_pct = None
-    prev_change_income_pct = None
-    prev_total_expense = 0.0
-    prev_total_income = 0.0
+    total_income = ZERO
+    total_expense = ZERO
+    monthly_income_map: dict[str, Decimal] = defaultdict(lambda: ZERO)
+    monthly_expense_map: dict[str, Decimal] = defaultdict(lambda: ZERO)
+    category_expense_map: dict[str, Decimal] = defaultdict(lambda: ZERO)
+    category_count_map: dict[str, int] = defaultdict(int)
+    daily_net_map: dict[str, Decimal] = defaultdict(lambda: ZERO)
+    dow_totals: list[Decimal] = [ZERO] * 7
+    dow_counts: list[int] = [0] * 7
+    expenses_list: list[Transaction] = []
 
-    if parsed_start and parsed_end:
-        duration_days = (parsed_end.date() - parsed_start.date()).days + 1
-        prev_end_date = parsed_start - timedelta(seconds=1)
-        prev_start_date = prev_end_date - timedelta(days=duration_days)
+    for tx in txs:
+        amt = to_decimal(tx.amount)
+        month_key = tx.date.strftime("%Y-%m")
+        day_key = tx.date.strftime("%Y-%m-%d")
 
-        prev_kpi_query = text("""
-            SELECT
-                COALESCE(SUM(CASE WHEN type = 'income' THEN amount ELSE 0 END), 0) AS prev_income,
-                COALESCE(SUM(CASE WHEN type = 'expense' THEN amount ELSE 0 END), 0) AS prev_expense
-            FROM transactions
-            WHERE user_id = :user_id AND date >= :p_start AND date <= :p_end
-        """)
-        prev_row = db.session.execute(prev_kpi_query, {
-            'user_id': user_id,
-            'p_start': prev_start_date,
-            'p_end': prev_end_date
-        }).fetchone()
-
-        if prev_row:
-            prev_total_income = float(prev_row[0] or 0)
-            prev_total_expense = float(prev_row[1] or 0)
-            if prev_total_expense > 0:
-                prev_change_expense_pct = round(((total_expense - prev_total_expense) / prev_total_expense) * 100, 1)
-            if prev_total_income > 0:
-                prev_change_income_pct = round(((total_income - prev_total_income) / prev_total_income) * 100, 1)
-
-    # =========================================================================
-    # B. Chart 1: Monthly Income vs Expenses & Net Savings
-    # =========================================================================
-    monthly_query = text(f"""
-        SELECT
-            {month_expr} AS month,
-            COALESCE(SUM(CASE WHEN type = 'income' THEN amount ELSE 0 END), 0) AS income,
-            COALESCE(SUM(CASE WHEN type = 'expense' THEN amount ELSE 0 END), 0) AS expense
-        FROM transactions
-        WHERE {where_clause}
-        GROUP BY {month_expr}
-        ORDER BY month ASC
-    """)
-    monthly_rows = db.session.execute(monthly_query, params).fetchall()
-
-    monthly_labels = []
-    monthly_income = []
-    monthly_expenses = []
-    monthly_net = []
-
-    for r in monthly_rows:
-        m = r[0]
-        inc = float(r[1])
-        exp = float(r[2])
-        monthly_labels.append(m)
-        monthly_income.append(inc)
-        monthly_expenses.append(exp)
-        monthly_net.append(round(inc - exp, 2))
-
-    # =========================================================================
-    # C. Chart 2: Spending by Category (Donut with percentages)
-    # =========================================================================
-    by_cat_query = text(f"""
-        SELECT category, SUM(amount) AS total, COUNT(*) AS count
-        FROM transactions
-        WHERE {where_clause} AND type = 'expense'
-        GROUP BY category
-        ORDER BY total DESC
-    """)
-    by_cat_rows = db.session.execute(by_cat_query, params).fetchall()
-
-    category_labels = []
-    category_amounts = []
-    category_percentages = []
-    category_counts = []
-
-    for r in by_cat_rows:
-        cat = r[0]
-        amt = float(r[1])
-        cnt = int(r[2])
-        pct = round((amt / total_expense * 100), 1) if total_expense > 0 else 0
-        category_labels.append(cat)
-        category_amounts.append(amt)
-        category_percentages.append(pct)
-        category_counts.append(cnt)
-
-    # =========================================================================
-    # D. Chart 3: Category x Month (Stacked Bar & Heatmap Matrix)
-    # =========================================================================
-    cat_month_query = text(f"""
-        SELECT
-            {month_expr} AS month,
-            category,
-            SUM(amount) AS total
-        FROM transactions
-        WHERE {where_clause} AND type = 'expense'
-        GROUP BY {month_expr}, category
-        ORDER BY month ASC, total DESC
-    """)
-    cat_month_rows = db.session.execute(cat_month_query, params).fetchall()
-
-    # Build unique sets
-    all_months = sorted(list(set(r[0] for r in cat_month_rows)))
-    if not all_months and monthly_labels:
-        all_months = monthly_labels
-
-    all_categories = sorted(list(set(r[1] for r in cat_month_rows)))
-
-    # Matrix for heatmap: { category: { month: amount } }
-    heatmap_matrix = {cat: {m: 0.0 for m in all_months} for cat in all_categories}
-    heatmap_max = 0.0
-    heatmap_min = 0.0
-
-    for r in cat_month_rows:
-        m, cat, amt = r[0], r[1], float(r[2])
-        if cat in heatmap_matrix and m in heatmap_matrix[cat]:
-            heatmap_matrix[cat][m] = amt
-            if amt > heatmap_max:
-                heatmap_max = amt
-
-    # Format for Stacked Bar datasets: [{ label: cat, data: [...] }]
-    stacked_datasets = []
-    for cat in all_categories:
-        data_points = [heatmap_matrix[cat][m] for m in all_months]
-        stacked_datasets.append({
-            'label': cat,
-            'data': data_points
-        })
-
-    # =========================================================================
-    # E. Chart 4: Category Trends Over Time (Multi-line)
-    # =========================================================================
-    trends_datasets = []
-    for cat in all_categories[:8]:  # Top 8 categories for clear readability
-        data_points = [heatmap_matrix[cat][m] for m in all_months]
-        trends_datasets.append({
-            'label': cat,
-            'data': data_points
-        })
-
-    # =========================================================================
-    # F. Chart 5: Cumulative Balance / Running Net Worth
-    # =========================================================================
-    # Pull daily net changes to compute running balance cleanly
-    daily_net_query = text(f"""
-        SELECT
-            {date_str_expr} AS day,
-            SUM(CASE WHEN type = 'income' THEN amount ELSE -amount END) AS net_change
-        FROM transactions
-        WHERE {where_clause}
-        GROUP BY {date_str_expr}
-        ORDER BY day ASC
-    """)
-    daily_rows = db.session.execute(daily_net_query, params).fetchall()
-
-    cumulative_labels = []
-    cumulative_values = []
-    running_total = 0.0
-
-    for r in daily_rows:
-        day = r[0]
-        net = float(r[1])
-        running_total += net
-        cumulative_labels.append(day)
-        cumulative_values.append(round(running_total, 2))
-
-    # =========================================================================
-    # G. Chart 6: Top 10 Expenses in Range
-    # =========================================================================
-    top_expenses_query = text(f"""
-        SELECT
-            id,
-            {date_str_expr} AS tx_date,
-            category,
-            amount
-        FROM transactions
-        WHERE {where_clause} AND type = 'expense'
-        ORDER BY amount DESC, date DESC
-        LIMIT 10
-    """)
-    top_expense_rows = db.session.execute(top_expenses_query, params).fetchall()
-
-    top_expenses_list = [{
-        'id': r[0],
-        'date': str(r[1]),
-        'category': r[2],
-        'amount': float(r[3])
-    } for r in top_expense_rows]
-
-    # =========================================================================
-    # H. Chart 7: Month-over-Month Comparison
-    # =========================================================================
-    # Default to last two available months if not specified
-    if not compare_m1 or not compare_m2:
-        if len(all_months) >= 2:
-            compare_m1 = all_months[-2]
-            compare_m2 = all_months[-1]
-        elif len(all_months) == 1:
-            compare_m1 = all_months[0]
-            compare_m2 = all_months[0]
+        if tx.type == "income":
+            total_income += amt
+            monthly_income_map[month_key] += amt
+            daily_net_map[day_key] += amt
         else:
-            now_m = datetime.now().strftime('%Y-%m')
+            total_expense += amt
+            monthly_expense_map[month_key] += amt
+            category_expense_map[tx.category] += amt
+            category_count_map[tx.category] += 1
+            daily_net_map[day_key] -= amt
+            dow_idx = tx.date.weekday()  # 0=Mon .. 6=Sun
+            dow_totals[dow_idx] += amt
+            dow_counts[dow_idx] += 1
+            expenses_list.append(tx)
+
+    total_income = to_decimal(total_income)
+    total_expense = to_decimal(total_expense)
+    net_savings = to_decimal(total_income - total_expense)
+    savings_rate_dec = pct_of(net_savings, total_income) if total_income > ZERO else Decimal("0.0")
+
+    all_months = sorted(set(monthly_income_map.keys()) | set(monthly_expense_map.keys()))
+    active_months = max(len(all_months), 1)
+    avg_monthly_spend = safe_divide(total_expense, active_months)
+
+    # Category breakdown sorted descending by spend
+    sorted_categories = sorted(
+        category_expense_map.items(),
+        key=lambda item: (item[1], item[0]),
+        reverse=True,
+    )
+    highest_spend_category = sorted_categories[0][0] if sorted_categories else "None"
+    highest_spend_amount = to_decimal(sorted_categories[0][1]) if sorted_categories else ZERO
+
+    by_category: list[CategoryBreakdownItem] = [
+        CategoryBreakdownItem(
+            category=cat,
+            amount=to_decimal(amt),
+            amount_cents=decimal_to_cents(amt),
+            percentage=float(pct_of(amt, total_expense)),
+            count=category_count_map[cat],
+        )
+        for cat, amt in sorted_categories
+    ]
+
+    # Period-over-period comparison
+    prev_total_income = ZERO
+    prev_total_expense = ZERO
+    prev_change_expense_pct: float | None = None
+    prev_change_income_pct: float | None = None
+
+    if parsed_start and parsed_end and parsed_end >= parsed_start:
+        duration_days = (parsed_end - parsed_start).days + 1
+        prev_end_date = parsed_start - timedelta(days=1)
+        prev_start_date = prev_end_date - timedelta(days=duration_days - 1)
+        prev_txs = _filter_transactions(
+            db,
+            user_id=user_id,
+            start_dt=datetime(prev_start_date.year, prev_start_date.month, prev_start_date.day, 0, 0, 0),
+            end_dt=datetime(prev_end_date.year, prev_end_date.month, prev_end_date.day, 23, 59, 59, 999999),
+            categories=categories,
+            tx_type=tx_type,
+        )
+        for ptx in prev_txs:
+            pamt = to_decimal(ptx.amount)
+            if ptx.type == "income":
+                prev_total_income += pamt
+            else:
+                prev_total_expense += pamt
+        prev_total_income = to_decimal(prev_total_income)
+        prev_total_expense = to_decimal(prev_total_expense)
+        exp_delta = pct_change(total_expense, prev_total_expense)
+        inc_delta = pct_change(total_income, prev_total_income)
+        prev_change_expense_pct = float(exp_delta) if exp_delta is not None else None
+        prev_change_income_pct = float(inc_delta) if inc_delta is not None else None
+
+    # Monthly series
+    monthly: list[MonthlyPoint] = []
+    for m in all_months:
+        inc = to_decimal(monthly_income_map[m])
+        exp = to_decimal(monthly_expense_map[m])
+        monthly.append(
+            MonthlyPoint(
+                month=m,
+                income=inc,
+                expense=exp,
+                net=to_decimal(inc - exp),
+            )
+        )
+
+    # Cumulative running balance trajectory
+    cumulative: list[CumulativePoint] = []
+    running = ZERO
+    for day in sorted(daily_net_map.keys()):
+        running = to_decimal(running + daily_net_map[day])
+        cumulative.append(
+            CumulativePoint(
+                date=day,
+                balance=running,
+                balance_cents=decimal_to_cents(running),
+            )
+        )
+
+    # Top 10 largest expenses
+    top_expenses_sorted = sorted(
+        expenses_list,
+        key=lambda t: (to_decimal(t.amount), t.date, t.id),
+        reverse=True,
+    )[:10]
+    top_expenses = [serialize_transaction(t) for t in top_expenses_sorted]
+
+    # Month-over-Month comparison (scoped to all user's months so dropdown stays rich)
+    user_all_txs = _filter_transactions(db, user_id=user_id, tx_type="expense")
+    user_months = sorted({t.date.strftime("%Y-%m") for t in user_all_txs})
+    if not user_months and all_months:
+        user_months = list(all_months)
+
+    if not compare_m1 or not compare_m2:
+        if len(user_months) >= 2:
+            compare_m1 = user_months[-2]
+            compare_m2 = user_months[-1]
+        elif len(user_months) == 1:
+            compare_m1 = user_months[0]
+            compare_m2 = user_months[0]
+        else:
+            now_m = datetime.now(UTC).strftime("%Y-%m")
             compare_m1 = now_m
             compare_m2 = now_m
 
-    mom_query = text(f"""
-        SELECT
-            category,
-            COALESCE(SUM(CASE WHEN {month_expr} = :m1 THEN amount ELSE 0 END), 0) AS amt_m1,
-            COALESCE(SUM(CASE WHEN {month_expr} = :m2 THEN amount ELSE 0 END), 0) AS amt_m2
-        FROM transactions
-        WHERE user_id = :user_id AND type = 'expense' AND ({month_expr} = :m1 OR {month_expr} = :m2)
-        GROUP BY category
-        ORDER BY (COALESCE(SUM(CASE WHEN {month_expr} = :m2 THEN amount ELSE 0 END), 0) +
-                  COALESCE(SUM(CASE WHEN {month_expr} = :m1 THEN amount ELSE 0 END), 0)) DESC
-    """)
-    mom_rows = db.session.execute(mom_query, {
-        'user_id': user_id,
-        'm1': compare_m1,
-        'm2': compare_m2
-    }).fetchall()
+    mom_m1_map: dict[str, Decimal] = defaultdict(lambda: ZERO)
+    mom_m2_map: dict[str, Decimal] = defaultdict(lambda: ZERO)
+    for t in user_all_txs:
+        mk = t.date.strftime("%Y-%m")
+        if mk == compare_m1:
+            mom_m1_map[t.category] += to_decimal(t.amount)
+        if mk == compare_m2:
+            mom_m2_map[t.category] += to_decimal(t.amount)
 
-    mom_categories = []
-    mom_m1_values = []
-    mom_m2_values = []
-    mom_diff_values = []
+    mom_cats = sorted(
+        set(mom_m1_map.keys()) | set(mom_m2_map.keys()),
+        key=lambda c: (mom_m1_map[c] + mom_m2_map[c], c),
+        reverse=True,
+    )
+    mom_items = [
+        MoMCategoryPoint(
+            category=cat,
+            m1_amount=to_decimal(mom_m1_map[cat]),
+            m2_amount=to_decimal(mom_m2_map[cat]),
+            diff=to_decimal(mom_m2_map[cat] - mom_m1_map[cat]),
+        )
+        for cat in mom_cats
+    ]
 
-    for r in mom_rows:
-        cat = r[0]
-        m1_val = float(r[1])
-        m2_val = float(r[2])
-        diff = m2_val - m1_val
-        mom_categories.append(cat)
-        mom_m1_values.append(m1_val)
-        mom_m2_values.append(m2_val)
-        mom_diff_values.append(round(diff, 2))
-
-    # =========================================================================
-    # I. Chart 8: Day of Week & Transaction Metrics
-    # =========================================================================
-    dow_query = text(f"""
-        SELECT
-            {dow_expr} AS dow,
-            COALESCE(SUM(amount), 0) AS total,
-            COUNT(*) AS count
-        FROM transactions
-        WHERE {where_clause} AND type = 'expense'
-        GROUP BY {dow_expr}
-        ORDER BY dow ASC
-    """)
-    dow_rows = db.session.execute(dow_query, params).fetchall()
-
-    dow_names = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun']
-    dow_totals = [0.0] * 7
-    dow_counts = [0] * 7
-
-    for r in dow_rows:
-        d_idx = int(r[0]) - 1
-        if 0 <= d_idx < 7:
-            dow_totals[d_idx] = float(r[1])
-            dow_counts[d_idx] = int(r[2])
+    # Day of week profile
+    day_of_week = [
+        DayOfWeekPoint(
+            day=DOW_NAMES[i],
+            total=to_decimal(dow_totals[i]),
+            count=dow_counts[i],
+        )
+        for i in range(7)
+    ]
 
     # Average transaction size by category
-    avg_tx_query = text(f"""
-        SELECT
-            category,
-            ROUND(CAST(AVG(amount) AS NUMERIC), 2) AS avg_amount,
-            COUNT(*) AS count
-        FROM transactions
-        WHERE {where_clause} AND type = 'expense'
-        GROUP BY category
-        ORDER BY avg_amount DESC
-        LIMIT 10
-    """)
-    avg_tx_rows = db.session.execute(avg_tx_query, params).fetchall()
-    avg_tx_data = [{
-        'category': r[0],
-        'avg_amount': float(r[1]),
-        'count': int(r[2])
-    } for r in avg_tx_rows]
+    avg_items = [
+        AvgTransactionItem(
+            category=cat,
+            avg_amount=safe_divide(amt, category_count_map[cat]),
+            count=category_count_map[cat],
+        )
+        for cat, amt in category_expense_map.items()
+    ]
+    avg_items.sort(key=lambda item: (item.avg_amount, item.category), reverse=True)
+    avg_items = avg_items[:10]
 
-    # =========================================================================
-    # J. Rule-Based Insights Generation (Server-Side, Zero External API)
-    # =========================================================================
-    insights = []
+    # Rule-based insights
+    insights = _build_insights(
+        total_income=total_income,
+        total_expense=total_expense,
+        net_savings=net_savings,
+        savings_rate=float(savings_rate_dec),
+        highest_spend_category=highest_spend_category,
+        highest_spend_amount=highest_spend_amount,
+        monthly=monthly,
+        prev_change_expense_pct=prev_change_expense_pct,
+        prev_total_expense=prev_total_expense,
+        day_of_week=day_of_week,
+        top_expenses=top_expenses,
+    )
 
-    # 1. Top Category Burn Insight
-    if highest_spend_category != "None" and total_expense > 0:
-        top_cat_share = round((highest_spend_amount / total_expense) * 100, 1)
-        insights.append({
-            'icon': 'bi-pie-chart-fill',
-            'type': 'primary',
-            'title': f'Dominant Expense: {highest_spend_category}',
-            'text': f'{highest_spend_category} accounts for {top_cat_share}% of all expenses (₹{highest_spend_amount:,.2f}) in this period.'
-        })
+    summary = AnalyticsSummary(
+        total_income=total_income,
+        total_income_cents=decimal_to_cents(total_income),
+        total_expense=total_expense,
+        total_expense_cents=decimal_to_cents(total_expense),
+        net_savings=net_savings,
+        net_savings_cents=decimal_to_cents(net_savings),
+        savings_rate=float(savings_rate_dec),
+        avg_monthly_spend=avg_monthly_spend,
+        avg_monthly_spend_cents=decimal_to_cents(avg_monthly_spend),
+        highest_spend_category=highest_spend_category,
+        highest_spend_amount=highest_spend_amount,
+        highest_spend_amount_cents=decimal_to_cents(highest_spend_amount),
+        prev_total_income=prev_total_income,
+        prev_total_expense=prev_total_expense,
+        prev_change_expense_pct=prev_change_expense_pct,
+        prev_change_income_pct=prev_change_income_pct,
+        total_tx_count=len(txs),
+        active_months=active_months,
+    )
 
-    # 2. Savings Rate & Health
-    if total_income > 0:
-        if savings_rate >= 30:
-            health_badge = 'Excellent'
-            badge_color = 'success'
-        elif savings_rate >= 15:
-            health_badge = 'Healthy'
-            badge_color = 'info'
-        elif savings_rate > 0:
-            health_badge = 'Modest'
-            badge_color = 'warning'
+    return AnalyticsResponse(
+        summary=summary,
+        monthly=monthly,
+        by_category=by_category,
+        cumulative=cumulative,
+        top_expenses=top_expenses,
+        mom_comparison=MoMComparison(
+            m1=compare_m1,
+            m2=compare_m2,
+            all_months=user_months,
+            items=mom_items,
+        ),
+        day_of_week=day_of_week,
+        avg_transaction=avg_items,
+        insights=insights,
+    )
+
+
+def _build_insights(
+    *,
+    total_income: Decimal,
+    total_expense: Decimal,
+    net_savings: Decimal,
+    savings_rate: float,
+    highest_spend_category: str,
+    highest_spend_amount: Decimal,
+    monthly: Iterable[MonthlyPoint],
+    prev_change_expense_pct: float | None,
+    prev_total_expense: Decimal,
+    day_of_week: list[DayOfWeekPoint],
+    top_expenses: list[TransactionOut],
+) -> list[FinancialInsight]:
+    insights: list[FinancialInsight] = []
+
+    if highest_spend_category != "None" and total_expense > ZERO:
+        share = pct_of(highest_spend_amount, total_expense)
+        insights.append(
+            FinancialInsight(
+                severity="info",
+                title=f"Top Spend Driver: {highest_spend_category}",
+                text=(
+                    f"{highest_spend_category} represents {share}% of expenses "
+                    f"(${format_money(highest_spend_amount)}) in the selected window."
+                ),
+            )
+        )
+
+    if total_income > ZERO:
+        if savings_rate >= 30.0:
+            sev = "positive"
+            label = "Strong"
+        elif savings_rate >= 15.0:
+            sev = "info"
+            label = "Healthy"
+        elif savings_rate > 0.0:
+            sev = "warning"
+            label = "Thin Margin"
         else:
-            health_badge = 'Negative (Deficit)'
-            badge_color = 'danger'
+            sev = "negative"
+            label = "Deficit"
+        insights.append(
+            FinancialInsight(
+                severity=sev,  # type: ignore[arg-type]
+                title=f"Savings Rate: {savings_rate:.1f}% ({label})",
+                text=(
+                    f"Net cashflow is ${format_money(net_savings)} on "
+                    f"${format_money(total_income)} of total income."
+                ),
+            )
+        )
 
-        insights.append({
-            'icon': 'bi-piggy-bank-fill',
-            'type': badge_color,
-            'title': f'Savings Rate: {savings_rate}% ({health_badge})',
-            'text': f'You netted ₹{net_savings:,.2f} in savings from ₹{total_income:,.2f} total income.'
-        })
+    monthly_list = list(monthly)
+    if monthly_list:
+        best = max(monthly_list, key=lambda m: m.net)
+        if best.net > ZERO:
+            insights.append(
+                FinancialInsight(
+                    severity="positive",
+                    title=f"Strongest Cashflow Month: {best.month}",
+                    text=f"Peak net savings of +${format_money(best.net)} achieved in {best.month}.",
+                )
+            )
 
-    # 3. Best Savings Month
-    if monthly_labels:
-        best_month_idx = max(range(len(monthly_net)), key=lambda i: monthly_net[i])
-        best_month_name = monthly_labels[best_month_idx]
-        best_month_val = monthly_net[best_month_idx]
-        if best_month_val > 0:
-            insights.append({
-                'icon': 'bi-trophy-fill',
-                'type': 'success',
-                'title': f'Strongest Month: {best_month_name}',
-                'text': f'Your highest net savings occurred in {best_month_name} with +₹{best_month_val:,.2f} saved.'
-            })
-
-    # 4. Period Comparison
     if prev_change_expense_pct is not None:
-        direction = 'decreased' if prev_change_expense_pct < 0 else 'increased'
-        color = 'success' if prev_change_expense_pct < 0 else 'warning'
-        insights.append({
-            'icon': 'bi-graph-up-arrow' if prev_change_expense_pct > 0 else 'bi-graph-down-arrow',
-            'type': color,
-            'title': f'Spending Trend: {abs(prev_change_expense_pct)}% {direction}',
-            'text': f'Expenses {direction} compared to the preceding period (from ₹{prev_total_expense:,.2f} to ₹{total_expense:,.2f}).'
-        })
+        direction = "decreased" if prev_change_expense_pct < 0 else "increased"
+        sev = "positive" if prev_change_expense_pct <= 0 else "warning"
+        insights.append(
+            FinancialInsight(
+                severity=sev,  # type: ignore[arg-type]
+                title=f"Period Spend Trend: {abs(prev_change_expense_pct):.1f}% {direction}",
+                text=(
+                    f"Spending {direction} from ${format_money(prev_total_expense)} to "
+                    f"${format_money(total_expense)} versus the preceding window."
+                ),
+            )
+        )
 
-    # 5. Peak Spending Day of Week
-    max_dow_val = max(dow_totals) if dow_totals else 0
-    if max_dow_val > 0:
-        peak_dow_idx = dow_totals.index(max_dow_val)
-        peak_day_name = dow_names[peak_dow_idx]
-        insights.append({
-            'icon': 'bi-calendar-week',
-            'type': 'secondary',
-            'title': f'Peak Spending Day: {peak_day_name}',
-            'text': f'{peak_day_name}s see your highest spend (₹{max_dow_val:,.2f} total across {dow_counts[peak_dow_idx]} transactions).'
-        })
+    peak_dow = max(day_of_week, key=lambda d: d.total, default=None)
+    if peak_dow and peak_dow.total > ZERO:
+        insights.append(
+            FinancialInsight(
+                severity="neutral",
+                title=f"Peak Spend Day: {peak_dow.day}",
+                text=(
+                    f"{peak_dow.day} accounts for ${format_money(peak_dow.total)} across "
+                    f"{peak_dow.count} expense transactions."
+                ),
+            )
+        )
 
-    # 6. Single Largest Transaction
-    if top_expenses_list:
-        largest = top_expenses_list[0]
-        insights.append({
-            'icon': 'bi-receipt',
-            'type': 'dark',
-            'title': f'Largest Ticket: ₹{largest["amount"]:,.2f}',
-            'text': f'Single largest expense was {largest["category"]} on {largest["date"]}.'
-        })
+    if top_expenses:
+        largest = top_expenses[0]
+        insights.append(
+            FinancialInsight(
+                severity="neutral",
+                title=f"Largest Single Outflow: ${format_money(largest.amount)}",
+                text=f"Recorded under {largest.category} on {largest.date}.",
+            )
+        )
 
-    return {
-        'summary': {
-            'total_income': total_income,
-            'total_expense': total_expense,
-            'net_savings': net_savings,
-            'savings_rate': savings_rate,
-            'avg_monthly_spend': avg_monthly_spend,
-            'highest_spend_category': highest_spend_category,
-            'highest_spend_amount': highest_spend_amount,
-            'prev_change_expense_pct': prev_change_expense_pct,
-            'prev_change_income_pct': prev_change_income_pct,
-            'total_tx_count': total_tx_count,
-            'active_months': active_months
-        },
-        'monthly': {
-            'labels': monthly_labels,
-            'income': monthly_income,
-            'expenses': monthly_expenses,
-            'net_savings': monthly_net
-        },
-        'by_category': {
-            'labels': category_labels,
-            'amounts': category_amounts,
-            'percentages': category_percentages,
-            'counts': category_counts
-        },
-        'category_monthly': {
-            'months': all_months,
-            'categories': all_categories,
-            'stacked_datasets': stacked_datasets,
-            'heatmap': heatmap_matrix,
-            'heatmap_max': heatmap_max
-        },
-        'category_trends': {
-            'months': all_months,
-            'datasets': trends_datasets
-        },
-        'cumulative': {
-            'labels': cumulative_labels,
-            'values': cumulative_values
-        },
-        'top_expenses': top_expenses_list,
-        'mom_comparison': {
-            'm1': compare_m1,
-            'm2': compare_m2,
-            'all_months': all_months,
-            'categories': mom_categories,
-            'm1_values': mom_m1_values,
-            'm2_values': mom_m2_values,
-            'diff_values': mom_diff_values
-        },
-        'day_of_week': {
-            'days': dow_names,
-            'totals': dow_totals,
-            'counts': dow_counts
-        },
-        'avg_transaction': avg_tx_data,
-        'insights': insights
-    }
+    return insights
+
+
+def calculate_projection(
+    db: Session,
+    *,
+    user_id: int,
+    payload: ProjectionRequest,
+) -> ProjectionResponse:
+    """Compute burn-rate and safe daily allowance with exact Decimal & zero-division protection."""
+    all_txs = _filter_transactions(db, user_id=user_id)
+    now = datetime.now(UTC)
+
+    live_balance = ZERO
+    live_month_expenses = ZERO
+    for tx in all_txs:
+        amt = to_decimal(tx.amount)
+        if tx.type == "income":
+            live_balance += amt
+        else:
+            live_balance -= amt
+            if tx.date.year == now.year and tx.date.month == now.month:
+                live_month_expenses += amt
+
+    current_balance = (
+        to_decimal(payload.current_balance)
+        if payload.current_balance is not None
+        else to_decimal(live_balance)
+    )
+    month_expenses = (
+        to_decimal(payload.month_expenses)
+        if payload.month_expenses is not None
+        else to_decimal(live_month_expenses)
+    )
+    target_savings = to_decimal(payload.target_savings)
+    days_elapsed = payload.days_elapsed if payload.days_elapsed is not None else now.day
+    days_left = payload.days_left
+
+    # Zero-division safe daily burn rate
+    daily_burn_rate = (
+        safe_divide(month_expenses, days_elapsed, default=ZERO, quant=CENT) if days_elapsed > 0 else ZERO
+    )
+
+    projected_remaining_spend = to_decimal(daily_burn_rate * Decimal(days_left))
+    projected_month_expenses = to_decimal(month_expenses + projected_remaining_spend)
+    projected_end_balance = to_decimal(current_balance - projected_remaining_spend)
+
+    # Zero-division safe daily allowance
+    spendable_budget = to_decimal(current_balance - target_savings)
+    if days_left <= 0:
+        per_day_allowance = ZERO
+        status_label = "period_complete"
+    else:
+        per_day_allowance = safe_divide(spendable_budget, days_left, default=ZERO, quant=CENT)
+        if projected_end_balance >= target_savings and per_day_allowance >= daily_burn_rate:
+            status_label = "on_track"
+        elif per_day_allowance > ZERO:
+            status_label = "tight"
+        else:
+            status_label = "at_risk"
+
+    return ProjectionResponse(
+        current_balance=current_balance,
+        current_balance_cents=decimal_to_cents(current_balance),
+        month_expenses=month_expenses,
+        month_expenses_cents=decimal_to_cents(month_expenses),
+        target_savings=target_savings,
+        days_elapsed=days_elapsed,
+        days_left=days_left,
+        daily_burn_rate=daily_burn_rate,
+        per_day_allowance=per_day_allowance,
+        projected_month_expenses=projected_month_expenses,
+        projected_end_balance=projected_end_balance,
+        status=status_label,  # type: ignore[arg-type]
+    )
